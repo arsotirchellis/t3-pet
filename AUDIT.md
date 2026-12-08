@@ -3,8 +3,8 @@
 **Last audit:** 2026-12-08
 **Last audit model:** Gemini 4 Neon, extra-high reasoning
 **Scope:** Standalone repository `t3-pet` (`arsotirchellis/t3-pet`), baseline `origin/main` commit `e8429ee` (`Show forked threads like any other thread`). First baseline audit (no prior `AUDIT.md` or `origin/audit` existed).
-**Method:** Parallel 5-track deep source review across all 26 source, renderer, packaging, and tooling files (~4,507 LOC) with main-agent verification of every finding against `origin/main` (`e8429ee`), plus `node tools/check.js`, `npm audit --package-lock-only --json`, and live lockfile/SQLite checks.
-**Validation:** `node tools/check.js` passed (`database fallback checks passed`, `state rule checks passed`); `git diff --name-status HEAD origin/main` verified clean before audit edits.
+**Method:** Parallel 5-track deep source review across all 26 source, renderer, packaging, and tooling files (~4,507 LOC) with main-agent verification of every finding against `origin/main` (`e8429ee`), plus `node tools/check.js`, `npm audit --package-lock-only --json`, `npm view electron@45 version`, and live `node:sqlite` / `package-lock.json` verification.
+**Validation:** `node tools/check.js` passed (`database fallback checks passed`, `state rule checks passed`); `npm audit --package-lock-only` reported 13 dev-only vulnerabilities (1 critical, 1 high, 11 moderate); `git diff --name-status HEAD origin/main` verified clean (only `AUDIT.md` differs from `origin/main`); `git diff --check "$(git merge-base origin/main HEAD)"` passed. Packaging builds (`dist:win`, `dist:mac`), `snapshot`, and `test:pipeline` were intentionally skipped because this audit is documentation-only and no `node_modules` or `~/.codex/skills/hatch-pet` checkout is installed here.
 
 ## Audit Tracks
 
@@ -12,18 +12,19 @@
 | --- | --- | --- |
 | Track 1: Electron, IPC, Secrets, Platform & Renderer | `src/main.js`, `src/preload.js`, `src/platform.js`, `src/pets.js`, `src/renderer/*` | Completed |
 | Track 2: T3 Client, Auth, OAuth & MCP Protocol | `src/t3client.js`, `src/main.js` (auth/secrets), `src/platform.js` | Completed |
-| Track 3: SQLite Watcher, Task State Machine, Polling & Muting | `src/watcher.js`, `src/tasks.js`, `src/main.js` (polling/mutes) | Integrating |
+| Track 3: SQLite Watcher, Task State Machine, Polling & Muting | `src/watcher.js`, `src/tasks.js`, `src/main.js` (polling/mutes) | Completed |
 | Track 4: Pet Builder, Codex App-Server, AI Providers & Exec | `src/builder.js`, `src/codex-appserver.js`, `src/pets.js`, `src/main.js` | Completed |
-| Track 5: Packaging, Supply Chain, Dependencies & Tooling | `package.json`, `package-lock.json`, `.npmrc`, `assets/*`, `tools/*`, `README.md` | Integrating |
+| Track 5: Packaging, Supply Chain, Dependencies & Tooling | `package.json`, `package-lock.json`, `.npmrc`, `assets/*`, `tools/*`, `README.md` | Completed |
 
 ## Summary
 
 | Severity | Count | Findings |
 | --- | ---: | --- |
 | Critical | 2 | `SEC-07`, `SEC-08` |
-| High | 9 | `SEC-01`, `SEC-02`, `SEC-03`, `SEC-09`, `SEC-10`, `SEC-11`, `REL-01`, `REL-11`, `REL-12` |
-| Medium | 12 | `SEC-04`, `SEC-05`, `SEC-06`, `REL-02`, `REL-03`, `REL-04`, `REL-13`, `REL-19`, `REL-20`, `REL-21`, `REL-22`, `REL-23` |
-| Low | 2 | `SEC-16`, `REL-05` |
+| High | 15 | `SEC-01`, `SEC-02`, `SEC-03`, `SEC-09`, `SEC-10`, `SEC-11`, `SEC-12`, `REL-01`, `REL-06`, `REL-07`, `REL-08`, `REL-09`, `REL-10`, `REL-11`, `REL-12` |
+| Medium | 21 | `SEC-04`, `SEC-05`, `SEC-06`, `SEC-13`, `SEC-14`, `SEC-15`, `REL-02`, `REL-03`, `REL-04`, `REL-13`, `REL-14`, `REL-15`, `REL-16`, `REL-17`, `REL-18`, `REL-19`, `REL-20`, `REL-21`, `REL-22`, `REL-23`, `REL-24` |
+| Low | 4 | `SEC-16`, `REL-05`, `REL-25`, `REL-26` |
+| **Total** | **42** | 16 Security (`SEC-01`–`SEC-16`), 26 Reliability & Correctness (`REL-01`–`REL-26`) |
 
 ---
 
@@ -252,6 +253,30 @@ In `pets.js:readPet`, resolve `fs.realpathSync(dir)` and `fs.realpathSync(sheet)
 
 ---
 
+### SEC-12: Electron Fuses left at insecure defaults, macOS `hardenedRuntime: false` + ad-hoc signing, and unsigned user-writable Windows installs undermine main-process credential isolation
+
+- **Status:** New
+- **Severity:** High
+- **Last checked:** 2026-12-08
+- **Checked with:** Gemini 4 Neon, extra-high reasoning
+- **Affected:** `package.json` (`build`, lines 43–102); `package-lock.json` (`@electron/fuses@1.8.0`, line 78); `README.md:33-38, 62-67, 141-143`
+
+**Evidence:**
+- `package.json:43-102`: Sets `"asar": true` (line 56), but configures neither `"electronFuses"` (natively supported by `electron-builder@26.18.0`, which already bundles `@electron/fuses@1.8.0`) nor an `"afterPack"` hook. Packaged binaries inherit stock Electron defaults: `RunAsNode=true`, `EnableNodeOptionsEnvironmentVariable=true`, `EnableNodeCliInspectArguments=true`, `OnlyLoadAppFromAsar=false`, `EnableEmbeddedAsarIntegrityValidation=false`, and `EnableCookieEncryption=false`.
+- `package.json:93-94`: macOS build explicitly sets `"identity": "-"` and `"hardenedRuntime": false`, with no entitlements plist or notarization.
+- `package.json:57-80`: Windows NSIS build has no Authenticode signing and sets `"perMachine": false` (line 71), installing into user-writable `%LOCALAPPDATA%\Programs\`.
+
+**Why it is a problem:**
+T3 Pet's main process holds a decrypted **30-day full-access T3 OAuth token** (capable of starting threads and running arbitrary commands in T3) plus decrypted FAL/Venice API keys, yet the packaged binary lacks OS and Electron hardening to defend main-process isolation (`README.md:141-142`):
+1. **Unfused Electron binary:** Any local script/process launching T3 Pet with `NODE_OPTIONS=--require=...`, `--inspect`, or `ELECTRON_RUN_AS_NODE=1`—or placing loose files in `resources/app/`—executes arbitrary Node code inside T3 Pet's process and extracts decrypted tokens.
+2. **macOS `hardenedRuntime: false` + ad-hoc signing:** Disables library validation, DYLD env stripping (`DYLD_INSERT_LIBRARIES`), and debugger restrictions, allowing unprivileged local dylib injection/debugging against the process holding Keychain ACLs for `"T3 Pet Safe Storage"`. Ad-hoc signing also changes CDHash on every update, training users to click **Always Allow** on an un-hardened binary (`README.md:62-65`).
+3. **Unsigned user-writable Windows install:** Any non-elevated process can silently modify `T3 Pet.exe` or `resources/app.asar` with no UAC prompt, hijacking auto-start (`openAtLogin`) and DPAPI-protected credentials.
+
+**Recommended fix:**
+Add `"electronFuses"` under `package.json` `build` (`runAsNode: false`, `enableNodeOptionsEnvironmentVariable: false`, `enableNodeCliInspectArguments: false`, `onlyLoadAppFromAsar: true`, `enableEmbeddedAsarIntegrityValidation: true`, `enableCookieEncryption: true`, `loadBrowserProcessSpecificV8Snapshot: false` — note this modifies only packaged output in `dist/`, so `tools/electron-node.js` keeps working). Enable `"hardenedRuntime": true` with minimal entitlements on macOS immediately, and adopt Developer ID signing + notarization and Windows Authenticode signing (or per-machine install + published SHA-256 release checksums).
+
+---
+
 ### SEC-04: Default `redirect: 'follow'` on T3 HTTP calls leaks POST-body OAuth credentials cross-origin on 307/308 redirects
 
 - **Status:** New
@@ -330,6 +355,69 @@ Corroborated across Tracks 1, 2, 3, and 4. Uncaught `safeStorage.encryptString()
 
 ---
 
+### SEC-13: Unrevoked 30-day full-access tokens and orphaned DPAPI-encrypted secrets persist after uninstall (`deleteAppDataOnUninstall: false`)
+
+- **Status:** New
+- **Severity:** Medium
+- **Last checked:** 2026-12-08
+- **Checked with:** Gemini 4 Neon, extra-high reasoning
+- **Affected:** `package.json` (`build.nsis.deleteAppDataOnUninstall`, line 77); `src/main.js` (lines 23–24, 84–87, 104–115, 606–612); `src/t3client.js` (lines 189, 278–282); `README.md:34-35`
+
+**Evidence:**
+- `package.json:77`: `"deleteAppDataOnUninstall": false` preserves `%APPDATA%\T3 Pet\settings.json` (containing DPAPI-encrypted `secrets.read`, `secrets.actions`, `keys.fal`, `keys.venice`, plus `pet-events.log` and `pet-runs/`) on uninstall.
+- Neither the Windows NSIS uninstaller nor macOS app removal revokes active 30-day `T3 Pet (read-only)` / full-access `T3 Pet (actions)` sessions in T3 or clears login-item persistence.
+
+**Why it is a problem:**
+Users who uninstall T3 Pet expect its access to T3 to end. Instead, both 30-day tokens remain active on T3, and on Windows DPAPI (`CryptUnprotectData`) is scoped to the **Windows user account** (not the app binary), so any other process running as that user can still decrypt leftover `settings.json` blobs and invoke full-access T3 MCP commands.
+
+**Recommended fix:**
+Offer app-data removal and T3 session revocation (`t3 auth session revoke`) via a custom NSIS uninstall hook on Windows, and document explicit session-revocation and cleanup steps (including Keychain / `userData` / LaunchAgent removal) in `README.md`.
+
+---
+
+### SEC-14: Vulnerable transitive dev/build dependencies (`cross-spawn`, `tar`, `glob`, `minimatch`), outdated Electron (`45.4.1`), and missing CI/release provenance
+
+- **Status:** New
+- **Severity:** Medium
+- **Last checked:** 2026-12-08
+- **Checked with:** Gemini 4 Neon, extra-high reasoning
+- **Affected:** `package.json` (lines 17–20, 40–42); `package-lock.json` (lines 268, 1175, 1451, 1467, 1527, 1908, 2447, 3254); `.npmrc`; repository root (no `.github/workflows`)
+
+**Evidence:**
+- `package.json` has **zero runtime `dependencies`** (all 283 locked packages in `package-lock.json` are `dev: true`, and `node_modules` is excluded from `app.asar`). However, `npm audit --package-lock-only --json` reports **13 dev/build-time vulnerabilities (1 critical, 1 high, 11 moderate)**:
+  - `cross-spawn@7.0.6` (`package-lock.json:1175`, via `electron-builder` -> `builder-util` & `@malept/cross-spawn-promise`): **Critical** `GHSA-ghv9-86vm-4v8m` (`<7.1.0`, Windows batch command injection), **High** `GHSA-m6qr-m48x-3xhh` (`<7.1.0`, Windows backslash-before-quote argument injection), **High** `GHSA-w3gc-668g-rf8f` (`<7.1.1`, Windows command injection). Directly fixable (`npm audit fix` -> `>=7.1.1`).
+  - `tar@7.5.23` (`package-lock.json:3254`, via `app-builder-lib` & `node-gyp`): **High** (23 advisories affecting `<=8.0.1`, including symlink containment bypasses `GHSA-mhqm-9wj8-w7r4`/`GHSA-4pf9-5fpx-xmr6`, PAX forgery `GHSA-mpg7-vg3p-wc3m`, and OOM DoS `GHSA-7c32-79xj-j3jp`).
+  - `glob@7.2.3` (`package-lock.json:1908`, deprecated, via `@electron/asar@3.4.1` & `rimraf@2.6.3`): **Moderate** `GHSA-c6wh-w8c3-cv3g`.
+  - `minimatch@10.2.6` (`package-lock.json:2447`) and `9.0.9` (`package-lock.json:268`): **Moderate** `GHSA-g3hv-75wg-m249`, `GHSA-c859-jr93-m5j4`.
+- `package.json:18` uses floating `"electron": "^45.4.1"` (`package-lock.json:1451` locked at `45.4.1`), trailing `electron@45.6.1` (verified via `npm view electron@45 version`), missing upstream Chromium/Node security patches. `package.json:41` (`node >=20`) also mismatches `electron@45.4.1`'s actual requirement (`node >=22.12.0`, `package-lock.json:1467`).
+- No `.github/workflows` CI, automated test/audit gating, Dependabot config, or reproducible CI release builds / SHA-256 checksums exist; GitHub releases are built manually on developer workstations.
+
+**Why it is a problem:**
+End users ship with an older Electron patch level (`45.4.1`) and receive manually built unsigned installers without verifiable checksums or provenance; meanwhile Windows developer/release hosts running `electron-builder` are exposed to `cross-spawn@7.0.6` and `tar@7.5.23` advisories, and caret ranges allow `npm install` to drift silently.
+
+**Recommended fix:**
+Update `cross-spawn` to `>=7.1.1` immediately, pin exact `"electron": "45.6.1"` (or latest `45.x`) and `"electron-builder": "26.18.0"`, update `engines.node` to `>=22.12.0`, add `engine-strict=true` / `save-exact=true` to `.npmrc` and recommend `npm ci`, and add `.github/workflows/ci.yml` (`npm ci`, `npm run check`, `npm audit`), `.github/dependabot.yml`, and CI-built releases with SHA-256 checksums.
+
+---
+
+### SEC-15: Helper scripts leak 30-day T3 sessions (`tools/snapshot.js`), run unsandboxed Codex with broken arg parsing (`tools/codex-probe.js`), and encourage un-gitignored plaintext API key files (`tools/provider-test.js`)
+
+- **Status:** New
+- **Severity:** Medium
+- **Last checked:** 2026-12-08
+- **Checked with:** Gemini 4 Neon, extra-high reasoning
+- **Affected:** `tools/snapshot.js` (lines 8–16); `tools/codex-probe.js` (lines 7–39); `tools/provider-test.js` (lines 2, 7–12, 18, 22–24); `.gitignore` (lines 1–6)
+
+**Evidence:**
+- `tools/snapshot.js:8-16`: Calls `await src.snapshot()` without `try/finally` and without `SIGINT`/`SIGTERM` handlers; `T3Client.readCredential()` mints a **30-day** session (`--ttl 30d`, `src/t3client.js:189`), and `revokeSession` silently ignores failures (`src/t3client.js:173-176`). Any error or `Ctrl+C` during polling leaves an active 30-day read-only session in T3, contradicting `README.md:186` ("temporary read-only session, then revokes it").
+- `tools/codex-probe.js:7-39`: Invokes `CodexAppServer.runTurn` (`sandbox: 'danger-full-access'`, `approvalPolicy: 'never'`) in `.` by default; running `node tools/codex-probe.js --generate` treats `--generate` as `cwd` and runs `fs.mkdirSync('./--generate')`; `finally` unconditionally executes `process.exit(0)` (masking failures); and no `SIGINT` handler stops `cs`.
+- `tools/provider-test.js:2,8,12,22`: Instructs developers to store FAL/Venice API keys in plaintext files (while `.gitignore:1-6` omits `.env*`, `*.key`, `*.pem`, `*.p12`, `*.pfx`, `__pycache__/`), hardcodes `pythonCmd: 'py'` (broken on macOS/Linux), skips checking `job` existence, and writes `path.join(runDir, job.output_path)` without containment validation.
+
+**Recommended fix:**
+Wrap `tools/snapshot.js` in `try/finally` with `SIGINT`/`SIGTERM` cleanup, use a short TTL (e.g., `5m`) and loud failure logging on revocation errors; default `codex-probe.js` probes to `sandbox: 'read-only'` with proper flag parsing and non-zero failure exit; update `provider-test.js` to use `defaultPython()` and env vars (`FAL_KEY`/`VENICE_API_KEY`) with `runDir` containment checks; and add secret/cert/Python-cache patterns to `.gitignore`.
+
+---
+
 ### SEC-16: macOS dev LaunchAgent plist permissions, frozen `PATH`, unchecked failures, and `PATH`-relative OS helper spawns
 
 - **Status:** New
@@ -369,6 +457,146 @@ Any stalled response body or unclosed `text/event-stream` response hangs `res.te
 
 **Recommended fix:**
 Move body reading inside the `try` block guarded by the same `AbortController` so `clearTimeout(timer)` runs only after body completion, and enforce a bounded streaming byte limit (e.g., 4–8 MB) before decoding JSON/SSE.
+
+---
+
+### REL-06: Broken `readThread()` cache-freshness tautology permanently blocks re-reading `waiting` threads and starves the 6-read poll budget
+
+- **Status:** New
+- **Severity:** High
+- **Last checked:** 2026-12-08
+- **Checked with:** Gemini 4 Neon, extra-high reasoning
+- **Affected:** `src/tasks.js` (`TaskSource.readThread`, lines 139–142; `TaskSource.snapshot`, lines 276–285)
+
+**Evidence:**
+- `src/tasks.js:139-142`:
+  ```js
+  const fresh = c && c.runId === t.runId && c.status === t.status && (
+    ACTIVE.has(t.status) ? Date.now() - c.at < READ_TTL_MS : c.updatedAt === t.updatedAt || !ACTIVE.has(t.status)
+  );
+  if (fresh) return c;
+  ```
+- `src/tasks.js:281-284`:
+  ```js
+  const needs = !c || c.runId !== t.runId || c.status !== t.status || (ACTIVE.has(t.status) && Date.now() - c.at > READ_TTL_MS) || (t.status === 'waiting' && c.updatedAt !== t.updatedAt);
+  if (!needs) continue;
+  budget--;
+  try { await this.readThread(t); } catch (e) { ... }
+  ```
+
+**Why it is a problem:**
+`ACTIVE` (`src/tasks.js:6`) does not contain `'waiting'`. In the ternary's else-branch, `ACTIVE.has(t.status)` is already guaranteed `false`, making `!ACTIVE.has(t.status)` tautologically `true` and rendering `c.updatedAt === t.updatedAt` dead code.
+1. **Lost approval prompts:** If a `waiting` thread is read once at `updatedAt = T1` (e.g., while `pendingRequestCount === 0` or on an earlier approval within the same run) and later updates to `T2` with a new approval/input request while staying `status: 'waiting'`, line 281 sees `c.updatedAt !== t.updatedAt` and calls `readThread(t)`—which returns the stale cached entry without querying T3 or updating `c.updatedAt`. The user never sees the new prompt or notification.
+2. **Permanent read-budget starvation:** Because `c.updatedAt` never updates, every such `waiting` thread consumes 1 of `MAX_READS_PER_POLL = 6` slots on every subsequent poll forever. Since `ordered` sorts newest `updatedAt` first (line 277), 6 updated waiting threads completely starve all other threads of detail reads.
+
+**Recommended fix:**
+Replace the else-branch on line 140 with `t.status === 'waiting' ? c.updatedAt === t.updatedAt : true` (or `c.updatedAt === t.updatedAt`), and decrement `budget` only when `readThread` actually issues a remote/local MCP read.
+
+---
+
+### REL-07: Unresponsive or offline linked machines stall the global poll loop for 30s–4+ minutes and still receive follow-up MCP RPCs
+
+- **Status:** New
+- **Severity:** High
+- **Last checked:** 2026-12-08
+- **Checked with:** Gemini 4 Neon, extra-high reasoning
+- **Affected:** `src/tasks.js` (`TaskSource.snapshot`, lines 89, 215–234, 239, 254–258, 276–290); `src/t3client.js` (line 44); `src/main.js` (lines 368–370)
+
+**Evidence:**
+- `src/tasks.js:218-233`: On `listThreads` failure for a link whose cached `this.envs` status is still `'reachable'` (cached 60s, line 89), line 229 sets `env.error = e.message` without changing `env.status` or updating `c.at`, and pushes `{ env, threads: c.threads, stale: true }`.
+- `src/tasks.js:239`: `for (const { env, threads } of lists)` silently discards `stale`.
+- `src/tasks.js:256,289`: `scheduleList` and `projectNames` gate on `env.status === 'reachable'`, ignoring `env.error`.
+- `src/tasks.js:278-285`: The read loop calls `readThread(t)` on stale cached threads from both failed (`env.error`) and offline/expired (`link.status !== 'reachable'`) machines every 15s (`READ_TTL_MS`).
+
+**Why it is a problem:**
+1. **30s–4+ minute global freeze:** When a linked machine stops responding, `listThreads` blocks for 30s, then `snapshot()` sequentially calls `scheduleList` (+30s), up to 6 `readThread` calls on its stale cached threads (+180s), and `projectNames` (+30s)—all inside `main.js`'s single global `polling` mutex—freezing local and healthy-machine updates for minutes and repeating immediately on the next 3s tick because `c.at` was never updated.
+2. **Stale frozen mood & missing project names:** Even when a link is explicitly `expired`/offline, cached `this.remote` threads never expire (freezing the pet in `running`/`waiting` mood indefinitely and continuing to hit `t3_thread_read`), while line 289 drops `this.projects` cache for unreachable links (unlike `this.schedules` on line 257), blanking out project names.
+
+**Recommended fix:**
+Skip `scheduleList`, `readThread`, and `projectNames` whenever `env.error` is set or `env.status !== 'reachable'` (and exclude `stale` candidates from the read loop); record per-remote failure backoff timestamps; isolate remote polling from local polling (or use tighter remote timeouts); retain cached `this.projects` while offline; and expire/downgrade long-stale cached remote threads.
+
+---
+
+### REL-08: `JSON.parse(null)` on SQL `NULL` `payload_json` crashes `readSnapshot()`, and a single corrupt JSON row breaks `readLocalVisits()`
+
+- **Status:** New
+- **Severity:** High
+- **Last checked:** 2026-12-08
+- **Checked with:** Gemini 4 Neon, extra-high reasoning
+- **Affected:** `src/watcher.js` (`readSnapshot`, lines 123–124, 129–131, 138–140, 147–157; `readLocalVisits`, lines 227–233)
+
+**Evidence:**
+- `src/watcher.js:123-124` (and identical patterns at lines 129–131 and 147–157):
+  ```js
+  let p = {}; try { p = JSON.parse(q.payload_json); } catch {}
+  addPending(q.thread_id, clip(p.prompt || p.title || ..., 160));
+  ```
+- `src/watcher.js:227-228`: `select thread_id, json_extract(payload_json,'$.lastVisitedAt') v from orchestration_v2_projection_threads where deleted_at is null` (and `json_extract(payload_json,'$.text')` at line 138).
+
+**Why it is a problem:**
+In JavaScript, `JSON.parse(null)` returns `null` without throwing, overwriting `p = {}`. The immediately following `p.prompt`, `p.snoozedUntil`, `p.settledAt`, or `p.lastVisitedAt` throws `TypeError: Cannot read properties of null`, aborting `readSnapshot()` with `{ ok: false, error: 'T3 database query failed (schema may have changed): ...' }`. Because `watcher.js:134-153` reads and parses every non-deleted/non-archived thread **before** applying `updated_at >= since`, a single historical row with `payload_json IS NULL` permanently breaks DB fallback mode. Likewise, a single row (including archived threads) with malformed JSON causes SQLite `json_extract(...)` in `readLocalVisits()` to throw `SQLITE_ERROR: malformed JSON`, returning `null` for **all** threads (triggering `REL-09`'s duplicate-notification loop).
+
+**Recommended fix:**
+Introduce a `safeJsonObject(raw)` helper returning `{}` unless parsed value is a non-null plain object, and guard SQL `json_extract` queries with `WHERE json_valid(payload_json)` (or parse per-row in JS with `try/catch`).
+
+---
+
+### REL-09: Zero SQLite `busy_timeout` triggers duplicate OS notifications in MCP mode and silently drops alerts in DB mode
+
+- **Status:** New
+- **Severity:** High
+- **Last checked:** 2026-12-08
+- **Checked with:** Gemini 4 Neon, extra-high reasoning
+- **Affected:** `src/watcher.js` (`readSnapshot`, lines 88, 214–215; `readLocalVisits`, lines 225, 232–233; `diffSnapshots`, line 241); `src/tasks.js` (`deriveState`, lines 33–34; `snapshot`, lines 237, 299); `src/main.js` (`poll`, lines 374–376)
+
+**Evidence:**
+- `src/watcher.js:88,225`: `db = new DatabaseSync(dbPath, { readOnly: true });` omits `timeout` (verified directly on Node's `node:sqlite`: `PRAGMA busy_timeout` defaults to `0`).
+- `src/tasks.js:237,299`: `const visits = s.preciseLocalUnread === false ? null : watcher.readLocalVisits();` (also ignores custom `s.t3DbPath`!) -> `const visitedAt = t.isLocal && visits ? (visits.get(t.id) || '') : undefined;`.
+- `src/main.js:375-376` & `src/watcher.js:241`: `snapshot = next;` overwrites `snapshot` even when `next.ok === false`, and `diffSnapshots` returns `[]` whenever `!prev.ok`.
+
+**Why it is a problem:**
+T3 Pet opens T3 Code's live SQLite DB every 3 seconds with zero busy wait. Whenever T3 performs a WAL checkpoint (`TRUNCATE`/`RESTART`), migration, or brief exclusive lock:
+1. **Spurious duplicate notifications in MCP mode:** `readLocalVisits()` catches `SQLITE_BUSY` and returns `null`. `tasks.js:299` turns `visitedAt` into `undefined`, making `deriveState()` (`tasks.js:33-34`) fall back to the 30-minute remote window. Any local `failed` or `needs-reply` thread finished within the last 30 minutes that the user **already read** flips `idle -> failed` / `idle -> needs-reply`, firing duplicate OS toasts/sounds/pet bubbles, then flips back to `idle` on the next poll—repeating on every lock blip.
+2. **Dropped alerts in DB mode:** `readSnapshot()` catches `SQLITE_BUSY` and returns `{ ok: false, error: '...schema may have changed...' }`. Overwriting `snapshot` with `{ ok: false }` causes the next healthy poll's `diffSnapshots()` to return `[]`, silently losing all alerts from that window while flashing "Cannot read T3".
+
+**Recommended fix:**
+Open `DatabaseSync` with `{ readOnly: true, timeout: 1500 }` (reporting `SQLITE_BUSY` separately from schema errors); pass `s.t3DbPath` to `readLocalVisits()` and retain the last good `visits` map across transient read failures; preserve `lastGoodSnapshot` in `main.js` across brief single-poll errors so diff baselines survive transient locks.
+
+---
+
+### REL-10: Notification diffing & `firstSeen`/`provisional` state-machine flaws cause bursts on reconnect/clock skew and lost alerts on fast/outage transitions
+
+- **Status:** New
+- **Severity:** High
+- **Last checked:** 2026-12-08
+- **Checked with:** Gemini 4 Neon, extra-high reasoning
+- **Affected:** `src/tasks.js` (lines 34, 83, 201, 210, 239–241, 298); `src/watcher.js` (`diffSnapshots`, lines 249–265)
+
+**Evidence:**
+- `src/tasks.js:241,298`:
+  ```js
+  if (!this.firstSeen.has(env.id)) this.firstSeen.set(env.id, Date.now());
+  ...
+  t.provisional = !t.delegated && !this.reads.has(t.key) && Date.parse(t.updatedAt) < (this.firstSeen.get(env.id) || 0);
+  ```
+- `src/watcher.js:260-264`:
+  ```js
+  if (t.state === was && (!b || b.runId === t.runId)) continue;
+  if (t.state === 'waiting' && was !== 'waiting') events.push({ kind: 'waiting', thread: t });
+  else if (t.state === 'needs-reply' && was !== 'needs-reply') events.push({ kind: 'needs-reply', thread: t });
+  else if (t.state === 'failed' && was !== 'failed') events.push({ kind: 'failed', thread: t });
+  else if (t.state === 'done' && (was === 'running' || was === 'waiting' || was === 'stale' || (b && b.runId !== t.runId))) events.push({ kind: 'done', thread: t });
+  ```
+
+**Why it is a problem:**
+1. **Notification burst on link reconnect:** `this.firstSeen` is never reset when a linked machine disconnects/expires. If a machine reconnects later with >6 unread waiting/needs-reply threads (exceeding `MAX_READS_PER_POLL = 6`), Poll 1 suppresses alerts (`!seenEnvs`) and reads 6 threads; for threads #7..#40, `updatedAt >= staleFirstSeen`, so `t.provisional` is `false`, and Poll 2 fires a notification burst for pre-existing threads as they get read.
+2. **Cross-machine clock skew:** A remote clock even seconds ahead of local time causes pre-existing threads beyond the initial 6-read budget to have `updatedAt >= localFirstSeen` (`provisional = false`), firing startup bursts on Poll 2. A remote clock >30 minutes behind makes `Date.parse(doneAt) > now - UNREAD_WINDOW_MS` (`tasks.js:34`) always `false`, silently suppressing all remote `done`/`failed`/`needs-reply` alerts.
+3. **Empty-at-startup machine swallows real alerts:** `this.firstSeen.set(env.id, Date.now())` runs inside `for (const raw of threads)`, so a machine with 0 initial threads sets `firstSeen` only when new threads appear; any beyond the first 6 get `provisional = true` and have their Poll 2 alerts swallowed.
+4. **Same-state new runs drop alerts (`watcher.js:260-264`):** Line 260 explicitly permits `b.runId !== t.runId` when `t.state === was`, yet lines 261–263 block it with `was !== 'waiting'`, `was !== 'needs-reply'`, and `was !== 'failed'` (only `done` on line 264 checks `b.runId !== t.runId`).
+5. **Brief local MCP blip silences remote alerts:** A single failed local `t3_environment_links` / `t3_thread_list` call drops to DB fallback (`environments: [local]`), removing remote `envId`s from `seenEnvs` so remote transitions during that 3s window are silenced on recovery.
+
+**Recommended fix:**
+Record `firstSeen` per listed environment (even with 0 threads) and mark unread threads provisional whenever an env transitions from unseen/disconnected to reachable without relying on cross-machine clock comparison; add `|| (b && b.runId !== t.runId)` to lines 261–263; and preserve remote `seenEnvs` across brief local MCP glitches.
 
 ---
 
@@ -513,6 +741,106 @@ Keep timeouts active across bounded streaming body reads (e.g., 50 MB images, 2 
 
 ---
 
+### REL-14: MCP vs DB fallback state-machine drift breaks `dismiss`, omits Settings projects, and fires spurious notifications on fallback
+
+- **Status:** New
+- **Severity:** Medium
+- **Last checked:** 2026-12-08
+- **Checked with:** Gemini 4 Neon, extra-high reasoning
+- **Affected:** `src/tasks.js` (lines 33, 35, 302, 340–359, 367–370); `src/watcher.js` (lines 126–132, 138–140, 151–174, 204); `src/renderer/panel.js` (line 322)
+
+**Evidence:**
+- `src/tasks.js:340-359,367-370` & `src/watcher.js:204`: `fallback()` never consults `this.dismissed`, and `watcher.readSnapshot()` outputs `runStatus` instead of `status`, so `act(key, 'dismiss')` stores `${t.runId}|undefined` and does nothing in DB mode while returning `{ ok: true }`. On MCP -> DB fallback (e.g., quitting T3), all previously dismissed local `waiting`/`failed`/`needs-reply` threads un-dismiss on the same local `envId` and re-notify.
+- `src/tasks.js:35` vs `src/watcher.js:158`: MCP caps unread finished threads at 24h, whereas `watcher.js` has no 24h cap (only 72h `lookbackHours`), so switching MCP -> DB flips unvisited 24–72h old `failed`/`needs-reply` threads from `idle` to active and fires spurious notifications.
+- `src/watcher.js:152-154,163-165`: Any unresolved `runtime_request` or non-done `turn_item` forces `waiting` forever even if the thread's latest run already completed/failed/cancelled, bypassing `lookbackHours` and `settledAt`.
+- `src/tasks.js:340-359` never populates `snap.projects` (Settings -> *Muted projects and schedules* always shows `"No recent projects."` in DB mode); `watcher.js:172` omits `'rolled_back'`/`'canceled'`; `watcher.js:158` drops failed/stopped runs with `completed_at IS NULL`; `watcher.js:138-140` `limit 1` doesn't skip empty-text assistant messages; and `watcher.js:151,154,158` & `tasks.js:33` compare ISO timestamps lexicographically (fragile across fractional seconds/timezones).
+
+**Recommended fix:**
+Apply `this.dismissed` and the 24h unread cap consistently in `fallback()`/`watcher.js`; gate DB pending requests on active/waiting run status; populate `snap.projects` in `fallback()`; support `rolled_back`/`canceled` and `updated_at` fallback; skip empty assistant messages; and compare timestamps via `Date.parse()`.
+
+---
+
+### REL-15: Muting & thread-action races: 5-minute empty-cache poisoning unmutes schedules, in-flight polls drop immediate updates, and fragile title/offline matching
+
+- **Status:** New
+- **Severity:** Medium
+- **Last checked:** 2026-12-08
+- **Checked with:** Gemini 4 Neon, extra-high reasoning
+- **Affected:** `src/tasks.js` (lines 85, 115–128, 226, 265–270, 324, 334–337, 346–347, 381); `src/main.js` (lines 368–369, 526–535, 556, 562–572); `src/renderer/panel.js` (lines 119, 302)
+
+**Evidence:**
+- `src/tasks.js:119-127,268`: If `list_scheduled_tasks` throws on initial fetch, `scheduleList()` still caches `{ at: Date.now(), tasks: [] }` for **5 minutes**. Because `scheds.set(env.id, [])` makes `scheds.has(t.envId)` `true`, line 268 runs `this.scheduleOf.delete(t.key)`, wiping prior schedule matches and unmuting all muted scheduled tasks for 5 minutes. `refreshRemotes()` (`lines 334-337`) also fails to invalidate `this.schedules` or `this.projects`.
+- `src/main.js:368-369,530,556,570` & `src/tasks.js:226,381`: `thread:action`, `mute:set`, and `settings:set` invoke `poll()`/`startPolling()`, which silently returns if `polling === true`. The in-flight poll then finishes with stale pre-toggle state (reverting UI or firing a toast for a just-muted thread) and overwrites `this.remote.get(t.envId).at = 0` (`tasks.js:381`) with pre-action data (`tasks.js:226`), delaying remote action reflection by a full `remotePollMs`.
+- `src/tasks.js:266,269,324,346-347`: `this.scheduleOf` is purely in-memory (lost on DB-mode restart); unbound schedule matching (`x.projectId === t.projectId && x.title === t.title`) collides on duplicate titles and breaks on auto-renames; and falsy `projectId` produces `projectKey = "<envId>/undefined"`, which can be muted from cards (`panel.js:302`) but never appears in Settings (`tasks.js:324`) to unmute.
+
+**Recommended fix:**
+Never cache empty `schedules` for 5 minutes on RPC failure (use short retry backoff and omit failed envs from `scheds`); clear `this.schedules`/`this.projects` in `refreshRemotes()`; add a `repollRequested` flag in `main.js` checked in `poll()`'s `finally` block and version-guard `this.remote.set`; persist recent `scheduleOf` hints if needed for DB restarts; and refuse muting when `projectId` is missing.
+
+**Notes:**
+In-flight poll drop corroborated independently by Tracks 1 and 3.
+
+---
+
+### REL-16: `TaskSource` omits thread-ID prefix & `lineage` guards against reading subagent/delegated child threads (`t3_thread_read` side-effect risk)
+
+- **Status:** New
+- **Severity:** Medium
+- **Last checked:** 2026-12-08
+- **Checked with:** Gemini 4 Neon, extra-high reasoning
+- **Affected:** `src/tasks.js` (`readThread`, lines 136–148; `normalize`, lines 180–181; `snapshot`, lines 243, 279) vs `src/watcher.js` (`isChildThread`, lines 73–78); `README.md:107`
+
+**Evidence:**
+- `src/watcher.js:73-78` checks `/^thread:(subagent|delegated-task)/.test(id)` and `payload.lineage.parentThreadId` (tested at `tools/check.js:130`).
+- `src/tasks.js:180-181` checks only top-level `raw.parentThreadId` and `raw.delegatedFrom` (omitting both the `thread:subagent:` / `thread:delegated-task:` ID-prefix guard and `raw.lineage?.parentThreadId`), and `readThread()` (lines 136–148) contains no self-guard at all.
+- Furthermore, `watcher.js` hides `thread:delegated-task:*` completely (`isChildThread === true`), while `tasks.js` keeps `t.delegated` threads visible (skipping only `readThread`), causing visibility drift between MCP and DB modes.
+
+**Why it is a problem:**
+Reading a subagent or delegated child thread via `t3_thread_read` has a destructive side effect in T3: it marks the child's final result as delivered (`README.md:107`, `src/tasks.js:274-275`). Relying solely on `includeSubagents: false` and top-level fields from T3's undocumented MCP contract leaves no defense-in-depth inside `readThread()` if a future T3 update nests lineage fields or returns a `thread:subagent:*` / `thread:delegated-task:*` entry.
+
+**Recommended fix:**
+Share one child/delegated detector across `watcher.js` and `tasks.js` checking ID prefixes, top-level and `lineage` parent fields (excluding `fork`), and `delegatedFrom`; enforce an unconditional refusal guard directly inside `readThread()`; and align delegated-thread visibility across MCP and DB modes.
+
+**Notes:**
+Corroborated by Tracks 2 and 3. Today `includeSubagents: false` (`src/tasks.js:131`) mitigates normal operation unless T3's contract drifts.
+
+---
+
+### REL-17: Unbounded synchronous SQLite full-table scans & N+1 queries block Electron's main thread every 3s, and MCP `limit: 40` truncates active threads
+
+- **Status:** New
+- **Severity:** Medium
+- **Last checked:** 2026-12-08
+- **Checked with:** Gemini 4 Neon, extra-high reasoning
+- **Affected:** `src/watcher.js` (`readSnapshot`, lines 97–192; `readLocalVisits`, lines 222–237); `src/tasks.js` (`projectNames`, line 105; `listThreads`, line 131)
+
+**Evidence:**
+- `src/watcher.js:225-230`: Every 3s in MCP mode, `readLocalVisits()` synchronously scans **every non-deleted thread ever created** (including archived threads) on Electron's main thread, evaluating `json_extract(payload_json, '$.lastVisitedAt')` per row.
+- `src/watcher.js:103-192`: Every 3s in DB mode, `readSnapshot()` runs a full-table `GROUP BY` on `orchestration_v2_projection_runs`, loads **all** historical request rows (including completed ones and full `payload_json`) from `orchestration_v2_projection_turn_items` without filtering `status` in SQL, parses `payload_json` for all threads before filtering `updated_at >= since`, and executes N+1 `lastAssistant` (unbounded `$.text` + regex stripping) and `todo` queries per recent thread synchronously on the main thread.
+- `src/tasks.js:131,105`: `t3_thread_list` fetches at most `limit: 40` threads per machine *including* muted scheduled tasks (a single muted 30-min per-run schedule produces 48 threads/day, evicting real waiting/active threads); `t3_project_list` truncates at `limit: 100`.
+
+**Recommended fix:**
+Filter `status NOT IN (...)`, `archived_at IS NULL`, and `updated_at >= ?` in SQL; query `readLocalVisits` only for the local thread IDs returned by MCP (`WHERE thread_id IN (...)`); cap message text via `substr(..., 1, 4000)`; skip `lastAssistant` when `detail` is already set and `state !== 'done'`; check DB mtime / `PRAGMA data_version` before re-scanning; and paginate or raise `t3_thread_list` / `t3_project_list` limits (or filter server-side if supported).
+
+---
+
+### REL-18: Unbounded in-memory cache growth in long-running `TaskSource` tray process
+
+- **Status:** New
+- **Severity:** Medium
+- **Last checked:** 2026-12-08
+- **Checked with:** Gemini 4 Neon, extra-high reasoning
+- **Affected:** `src/tasks.js` (`TaskSource` maps: `remote`, `projects`, `reads`, `dismissed`, `firstSeen`, `schedules`, `scheduleOf`, lines 78–85, 159, 268, 368)
+
+**Evidence:**
+- `this.reads` (`:80,159`) retains up to ~1.5 KB of `lastText` + metadata for every thread ever read across all machines with zero eviction (`.delete()`/`.clear()` never called).
+- `this.scheduleOf` (`:85,268`) deletes entries only for threads still in `candidates`; settled, >72h, or rolled-off scheduled threads accumulate forever (~1,440 leaked entries/month for one 30-min per-run schedule).
+- `this.dismissed` (`:81,368`) only deletes on `mark_unread`, never when threads age out or advance runs; `this.remote`, `this.projects`, `this.schedules`, and `this.firstSeen` are never pruned when an environment is unlinked.
+
+**Recommended fix:**
+Prune `this.reads`, `this.dismissed`, and (when online) `this.scheduleOf` against active/recent thread keys or a bounded LRU/TTL cap after each snapshot, and prune per-environment maps against current `environments`.
+
+---
+
 ### REL-19: Missing type/range validation on settings causes 1ms polling spin-loop DoS, `RangeError` crashes, and broken startup
 
 - **Status:** New
@@ -609,6 +937,25 @@ Validate/coerce `id`, `displayName`, `description`, and `spritesheetPath` as bou
 
 ---
 
+### REL-24: Major test-coverage blind spots in `tools/check.js` and broken/fragile helper scripts (`make-icons.py`, `pipeline-test.js`, `electron-node.js`, `toast-test.js`)
+
+- **Status:** New
+- **Severity:** Medium
+- **Last checked:** 2026-12-08
+- **Checked with:** Gemini 4 Neon, extra-high reasoning
+- **Affected:** `tools/check.js` (lines 1–131); `package.json` (line 12); `tools/make-icons.py` (lines 1–114); `tools/pipeline-test.js` (lines 12, 52, 56); `tools/electron-node.js` (lines 5–6); `tools/toast-test.js` (lines 4–11)
+
+**Evidence:**
+- `tools/check.js` (the sole test suite for `npm run check`) only exercises happy-path `watcher.js` and isolated `deriveState`/`diffSnapshots` calls. It has **0% test coverage** of `src/main.js`, `src/preload.js`, `src/t3client.js`, `src/builder.js`, `src/codex-appserver.js`, `src/pets.js`, `src/platform.js`, renderer escaping, `TaskSource.snapshot()`, `fallback()`, `readThread()`, `scheduleList()`, `act()`, `NULL` `payload_json`, and `SQLITE_BUSY`—explaining why `REL-06`–`REL-10` and `SEC-01`–`SEC-11` went undetected. Also skips `db.close()`/`fs.rmSync(dir)` if any assertion fails (lines 9–70).
+- `package.json:12` (`"icons": "python tools/make-icons.py"`): Fails immediately on macOS (verified: `python` not found; only `python3` exists). `tools/make-icons.py` also uses CRLF line endings, doesn't guard `getbbox() is None` (lines 29, 92), and opens `SRC` without `with`.
+- `tools/pipeline-test.js:12,56`: Never cleans up auto-created `os.tmpdir()` directories and logs `validation ok: v.ok` without asserting `v.ok === true` (exiting `0` on validation failure).
+- `tools/electron-node.js:5-6`: Exits `1` silently without printing `r.error.message` if Electron fails to spawn; `tools/toast-test.js:4-11` waits 6s even when notifications fail or are unsupported.
+
+**Recommended fix:**
+Wrap `check.js` temp-DB cleanup in `try/finally` and expand automated tests (`node:test`) to cover `t3client.js`, `tasks.js` orchestration, `watcher.js` fault injection, `pets.js`, `platform.js`, `builder.js` concurrency, and IPC/settings validators; invoke `make-icons.py` via `defaultPython()`; assert `v.ok === true` and clean up temp dirs in `pipeline-test.js`; log `r.error` in `electron-node.js`.
+
+---
+
 ### REL-05: OAuth response validation gaps and stale expired-actions status in `enableActions()` and `publicSettings()`
 
 - **Status:** New
@@ -625,3 +972,67 @@ Validate/coerce `id`, `displayName`, `description`, and `spritesheetPath` as bou
 
 **Recommended fix:**
 Guard `reg.json()` with `.catch(() => ({}))`, verify `back.origin + back.pathname === redirectUri`, check for `error` and non-empty `code`, validate `Number.isFinite(Number(tj.expires_in)) && Number(tj.expires_in) > 0`, and check `Date.parse(actions.expiresAt) > Date.now()` in `publicSettings()` and `session('actions')`.
+
+---
+
+### REL-25: Stale notification click opens malformed `t3code://` URL on the wrong machine
+
+- **Status:** New
+- **Severity:** Low
+- **Last checked:** 2026-12-08
+- **Checked with:** Gemini 4 Neon, extra-high reasoning
+- **Affected:** `src/main.js` (`openThread`, lines 191–197; `poll`, line 390; `t3:openThread`, line 520)
+
+**Evidence:**
+- `src/main.js:390`: `toast(..., () => openThread(e.thread.key));`
+- `src/main.js:191-197`:
+  ```js
+  const t = snapshot && snapshot.threads.find(x => x.key === key || x.id === key);
+  const env = (t && t.envId) || localEnvironmentId();
+  const id = (t && t.id) || key;
+  shell.openExternal(`t3code://threads/${encodeURIComponent(env)}/${encodeURIComponent(id)}`).catch(() => focusT3());
+  ```
+
+**Why it is a problem:**
+If a thread settles, is snoozed, archives, or rolls off `snapshot.threads` before the user clicks its OS notification, `t` is `undefined`: `env` falls back to `localEnvironmentId()` (wrong machine for linked threads) and `id` falls back to the composite `key` (`"<envId>/<threadId>"`), opening a malformed `t3code://threads/<localEnvId>/<envId>%2F<threadId>` URL. Similarly, `t3:openThread` IPC forwards arbitrary unbounded `key` strings when not found in `snapshot.threads`.
+
+**Recommended fix:**
+Capture `e.thread.envId` and `e.thread.id` directly in the notification click closure (and parse composite `key` cleanly), and restrict `t3:openThread` IPC to known threads or validated IDs.
+
+---
+
+### REL-26: Packaging asset bloat, macOS/Windows polish bugs, renderer background timers/hygiene, and `README.md` documentation drift
+
+- **Status:** New
+- **Severity:** Low
+- **Last checked:** 2026-12-08
+- **Checked with:** Gemini 4 Neon, extra-high reasoning
+- **Affected:** `package.json` (lines 47–55); `src/main.js` (lines 218–219, 334, 524, 618); `src/builder.js` (lines 82, 158, 226); `src/codex-appserver.js` (line 22); `src/renderer/panel.js` (lines 55–58, 89–96, 122, 262, 310–316, 444); `src/renderer/pet.js` (lines 91, 182, 320–332); `src/renderer/sprite.js` (line 11); `README.md` (lines 38, 43, 58–59, 78, 142–143)
+
+**Evidence:**
+- **Packaging (`package.json:47-55`):** `"files": ["src/**/*", "assets/**/*", "package.json"]` overrides `electron-builder`'s exclusion of `buildResources: "assets"`, packing ~1.62 MB of build-only files (`assets/brand/logo-source.png`, `assets/icon-1024.png`, `assets/icon.ico`) into `app.asar` and risking silently bundling future build/signing files placed in `assets/`.
+- **Platform polish:** `src/main.js:218-219,334` puts `petWin` at `'screen-saver'` on all macOS Spaces while `panelWin` stays at `'floating'` on one Space (pet renders over panel; clicking pet in full-screen Space opens panel on another Space). `ensureWindowsShortcut` (`src/main.js:618`) writes relative to CWD if `process.env.APPDATA` is unset. `pet:setVisible` (`src/main.js:524`) writes `source` into `pet-events.log` without stripping `\r`/`\n`.
+- **Renderer & disk hygiene:** Hidden `panelWin` keeps `avatar`/`emptyPet` `MiniSprite` timers and the 30s `render` interval ticking continuously (`panel.js:55-58,262`); `ago()`/`every()` (`panel.js:89-96,310-316`) render `NaN` on malformed inputs; `pet.js:320-332` can leave `setIgnoreMouseEvents(false)` stuck on blur without `mouseleave`; `panel.js:444` / `pet.js:91` / `sprite.js:11` interpolate URLs into HTML/CSS strings instead of safe DOM/CSS APIs; `RUNS_DIR` (`builder.js:158,226`) never cleans up old run folders; and `builder.js:82` / `codex-appserver.js:22` call `.toString('utf8')` on raw chunks instead of `StringDecoder`.
+- **`README.md` drift:** States `Node.js 20 or newer` (L43) while `electron@45.4.1` requires `>=22.12.0`; recommends macOS `right-click -> Open` (L38, removed in macOS Sequoia 15+ in favor of *System Settings -> Privacy & Security -> Open Anyway*); names the dev Windows shortcut `T3 Pet` instead of `T3 Pet (dev).lnk` (L58–59 vs `main.js:618`); says the header paw button recovers a lost pet (L78) when it only toggles show/hide; and lists 3 thread actions (L142–143) while `src/tasks.js:363` allows 7 (`settle`, `unsettle`, `mark_unread`, `snooze`, `pin`, `unpin`, `dismiss`).
+
+**Recommended fix:**
+Separate `buildResources` from runtime `assets` (or narrow `build.files`), align macOS window level/workspace settings, pause `panelWin` timers on `'hide'`, guard `APPDATA`/`NaN`/log newlines, add `RUNS_DIR` retention + `StringDecoder`, and bring `README.md` into sync with current behavior.
+
+---
+
+## Verified as Solid
+
+- **Core Electron isolation defaults & preload shape (`src/main.js:277,332`, `src/preload.js`):** `contextIsolation: true` and `nodeIntegration: false` are set on both windows (with Electron 45 defaulting `sandbox` and `webSecurity` to `true`), and `contextBridge.exposeInMainWorld` exposes fixed wrappers rather than raw `ipcRenderer` or Node primitives.
+- **Renderer XSS escaping on untrusted T3 data (`src/renderer/panel.js`, `src/renderer/pet.js`):** All untrusted strings from local/linked T3 threads, schedules, projects, machine labels, error messages, and pet metadata rendered via `innerHTML` pass through `esc()` (`& < > "`) into text nodes or double-quoted attributes; no direct XSS vector from prompt-injected thread content was found.
+- **`shell.openExternal` scheme enforcement (`src/main.js:188,196,519`):** Hardcoded to `t3code://`, `t3code://threads/<enc>/<enc>`, and `https://github.com/pingdotgg/t3code` (no arbitrary `file://`/`smb://` URL execution via `openExternal`).
+- **Thread-action MCP tool allowlist (`src/tasks.js:362-383`, `src/main.js:120-130`):** Full-access `actions` calls hardcode `t3_thread_organize`, allowlist `action`, resolve `threadId`/`environmentId` solely from server-sourced snapshots, isolate `read` and `actions` into separate `McpSession` instances, and strip `keys`/`secrets` from `publicSettings()`.
+- **SQLite query parameterization & handle cleanup (`src/watcher.js`):** All 8 SQL queries use static literals with `?` parameter binding (zero SQL injection), open with `{ readOnly: true }`, and close handles unconditionally in `finally`.
+- **OAuth PKCE & no local callback server (`src/t3client.js:251-263`):** Uses 32-byte CSPRNG PKCE `S256`, 16-byte CSPRNG `state`, and a synthetic discard-port redirect URI without opening a listening socket; bearer tokens are never passed on CLI argv or logged in normal paths.
+- **Supply chain & lockfile integrity (`package.json`, `package-lock.json`, `.npmrc`):** Zero runtime npm dependencies (all 283 locked packages are `dev: true` and excluded from `app.asar`); all 283 lockfile tarballs resolve over HTTPS from `registry.npmjs.org` with `sha512` integrity hashes; `tools/`, `node_modules/`, `.git/`, and `.npmrc` are excluded from `app.asar`.
+- **Cross-machine mute isolation & single-instance lock (`src/tasks.js:53-56`, `src/main.js:18-21,562-572`):** Mutes are keyed by `<environmentId>/<id>` (preventing cross-machine collisions) and mutated atomically one key at a time; single-instance locking runs before window/timer initialization; corrupt `settings.json` is backed up before falling back to defaults.
+
+## Coverage & Uncertainty Notes
+
+- **v2 `hatch-pet` skill script compatibility (`src/builder.js:242,295-307`):** The external `~/.codex/skills/hatch-pet/scripts/` directory is not part of this repository and is not installed on this host, so v2 skill script behavior could not be audited directly. Verify against upstream v2 `hatch-pet` scripts that (a) all look-direction jobs use a `look-` `kind` prefix, (b) no standard row depends on a `look-` job, and (c) `extract_strip_frames.py --states all` and `validate_atlas.py` succeed when rows 9–10 are absent.
+- **Undocumented T3 Code contracts (`src/t3client.js`, `src/watcher.js`, `src/tasks.js`):** T3 Code's `--subject mcp-client` CLI flag, local `statev2.sqlite` schema, and `t3_thread_list` `includeSubagents: false` behavior are undocumented upstream contracts (`README.md:115-116`); whether T3 Code's CLI supports scoping down the 5-minute setup session or revoking unused pairing tokens (`SEC-03`) depends on T3 Code's server implementation.
+- **Dependabot alerts API:** `gh api repos/arsotirchellis/t3-pet/dependabot/alerts?state=open` returned HTTP 403 (`Dependabot alerts are disabled for this repository`); dependency advisories were instead checked directly via `npm audit --package-lock-only --json`.
