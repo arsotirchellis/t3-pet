@@ -391,11 +391,12 @@ function createPetWindow() {
   win.loadFile(path.join(__dirname, 'renderer', 'pet.html'));
   win.webContents.on('did-finish-load', () => send(win, 'pet:layout', petLayout().sprite));
   win.once('ready-to-show', () => {
-    if (petWin !== win || win.isDestroyed()) return;
+    if (petWin !== win || win.isDestroyed() || settings.petHidden) return;
     win.showInactive();
     ensurePetOnTop('shown');
     petLog('pet shown', '(window created)');
     if (tray) tray.setContextMenu(trayMenu()); // the menu was built while the pet was still hidden
+    send(panelWin, 'pet:visibility', { visible: true });
   });
   win.on('closed', () => {
     if (petUnresponsiveTimer) { clearTimeout(petUnresponsiveTimer); petUnresponsiveTimer = null; }
@@ -764,11 +765,11 @@ onIpc('t3:get', 'panel', () => shell.openExternal('https://github.com/pingdotgg/
 onIpc('t3:openThread', 'either', (_e, key) => { if (typeof key === 'string') openThread(key); });
 onIpc('panel:pin', 'panel', (_e, pinned) => { panelPinned = !!pinned; });
 onIpc('panel:close', 'panel', () => { if (panelWin && !panelWin.isDestroyed()) panelWin.hide(); });
-handleIpc('pet:visibility', 'panel', () => ({ visible: petVisible() }));
+handleIpc('pet:visibility', 'panel', () => ({ visible: !settings.petHidden }));
 handleIpc('pet:setVisible', 'panel', (_e, show, source) => {
   const cleanSource = typeof source === 'string' ? source.replace(/[\r\n]+/g, ' ').trim().slice(0, 40) : '';
   setPetVisible(!!show, cleanSource || 'panel');
-  return { visible: petVisible() };
+  return { visible: !settings.petHidden };
 });
 handleIpc('pet:reset', 'panel', () => { resetPet(); return { visible: !settings.petHidden }; });
 handleIpc('thread:action', 'either', async (_e, req) => {

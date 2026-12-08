@@ -14,7 +14,7 @@ const { IS_WIN, killTree } = require('./platform');
 const VERSION = require('../package.json').version;
 const READ_LABEL = 'T3 Pet (read-only)';
 const ACTIONS_LABEL = 'T3 Pet (actions)';
-const SESSION_ID_RE = /^[A-Za-z0-9._:-]{1,200}$/;
+const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
 const LOCAL_HOSTS = new Set(['127.0.0.1', '::1', '[::1]', 'localhost']);
 const WIN_SHELL_UNSAFE_RE = /["\r\n\0%&|<>^!]/;
 const MAX_CLI_BYTES = 2 * 1024 * 1024;
@@ -160,6 +160,9 @@ function findNodeExe(preferDir) {
     const candidate = path.join(dir, 'node.exe');
     if (isExistingFile(candidate)) return { cmd: candidate, env: null };
   }
+  // Packaged Electron builds disable the runAsNode fuse (ELECTRON_RUN_AS_NODE=1 is ignored),
+  // so never fall back to process.execPath when running inside a packaged Electron binary.
+  if (process.versions && process.versions.electron && !process.defaultApp) return null;
   return {
     cmd: process.execPath,
     env: process.versions && process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : null,
@@ -178,11 +181,13 @@ function unwrapWindowsCmd(cmdPath, args) {
     const scriptPath = path.resolve(dir, jsMatch[1]);
     if (!/[\x00-\x1F\x7F]/.test(scriptPath) && isExistingFile(scriptPath)) {
       const node = findNodeExe(dir);
-      return {
-        cmd: node.cmd,
-        args: [scriptPath, ...args],
-        ...(node.env ? { env: { ...process.env, ...node.env } } : {}),
-      };
+      if (node) {
+        return {
+          cmd: node.cmd,
+          args: [scriptPath, ...args],
+          ...(node.env ? { env: { ...process.env, ...node.env } } : {}),
+        };
+      }
     }
   }
 

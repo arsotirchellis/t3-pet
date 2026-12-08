@@ -438,6 +438,35 @@ async function testT3Client() {
     assert.strictEqual(unwrapped.args[0], script);
     assert.deepStrictEqual(unwrapped.args.slice(1), ['auth', 'session', 'list']);
     assert.strictEqual(unwrapWindowsCmd(script, []), null);
+
+    // Packaged Electron builds disable runAsNode: unwrapWindowsCmd must return null when no node.exe exists
+    const origPath = process.env.PATH;
+    const origPathWin = process.env.Path;
+    const hadElectron = Object.prototype.hasOwnProperty.call(process.versions, 'electron');
+    const origElectronDesc = Object.getOwnPropertyDescriptor(process.versions, 'electron');
+    const origDefaultApp = process.defaultApp;
+    try {
+      process.env.PATH = dir;
+      if (origPathWin !== undefined) process.env.Path = dir;
+      Object.defineProperty(process.versions, 'electron', { value: '45.6.1', configurable: true, writable: true, enumerable: true });
+      process.defaultApp = false;
+      assert.strictEqual(
+        unwrapWindowsCmd(shim, ['auth', 'session', 'list']),
+        null,
+        'packaged Electron without node.exe must not fall back to ELECTRON_RUN_AS_NODE'
+      );
+      // When sibling node.exe IS present, unwrapWindowsCmd uses it directly
+      const fakeNode = path.join(dir, 'node.exe');
+      fs.writeFileSync(fakeNode, '');
+      const withSibling = unwrapWindowsCmd(shim, ['auth', 'session', 'list']);
+      assert.ok(withSibling && withSibling.cmd === fakeNode && !withSibling.env, 'sibling node.exe should be used directly');
+    } finally {
+      if (origPath === undefined) delete process.env.PATH; else process.env.PATH = origPath;
+      if (origPathWin === undefined) delete process.env.Path; else process.env.Path = origPathWin;
+      if (hadElectron && origElectronDesc) Object.defineProperty(process.versions, 'electron', origElectronDesc);
+      else delete process.versions.electron;
+      if (origDefaultApp === undefined) delete process.defaultApp; else process.defaultApp = origDefaultApp;
+    }
   });
 
   assert.strictEqual(
@@ -506,6 +535,9 @@ async function testT3Client() {
     const c = new T3Client({ loadSecret: () => null, saveSecret: () => {} });
     c.cli = async () => { cliCalls++; return { code: 0, stdout: '', stderr: '' }; };
     assert.strictEqual(await c.revokeSession('../evil'), false);
+    assert.strictEqual(await c.revokeSession('--all'), false, 'leading dash must be rejected to prevent CLI flag injection');
+    assert.strictEqual(await c.revokeSession('-h'), false, 'leading dash must be rejected');
+    assert.strictEqual(await c.revokeSession('.hidden'), false, 'must start with alphanumeric');
     assert.strictEqual(await c.revokeSession('id with space'), false);
     assert.strictEqual(await c.revokeSession('id&calc'), false);
     assert.strictEqual(await c.revokeSession(''), false);

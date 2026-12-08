@@ -91,6 +91,9 @@ function resolveCodexCommand(codexCmd) {
       const candidate = path.join(dir, 'node.exe');
       if (isExistingFile(candidate)) return { cmd: candidate, env: null };
     }
+    // Packaged Electron builds disable the runAsNode fuse (ELECTRON_RUN_AS_NODE=1 is ignored),
+    // so never fall back to process.execPath when running inside a packaged Electron binary.
+    if (process.versions && process.versions.electron && !process.defaultApp) return null;
     return {
       cmd: process.execPath,
       env: process.versions && process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : null,
@@ -107,6 +110,9 @@ function resolveCodexCommand(codexCmd) {
       throw new Error(`Codex script target not found: ${scriptPath}`);
     }
     const node = findNodeExe(path.dirname(cmdPath));
+    if (!node) {
+      throw new Error(`Node.js (node.exe) was not found on PATH to run ${cmdPath}`);
+    }
     return { cmd: node.cmd, args: [scriptPath, 'app-server'], ...(node.env ? { env: node.env } : {}) };
   };
 
