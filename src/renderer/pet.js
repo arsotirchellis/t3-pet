@@ -78,6 +78,15 @@ function measureRows(dataUrl, atlas) {
   });
 }
 
+function cssUrl(url) {
+  const safe = String(url || '')
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\r/g, '\\d ')
+    .replace(/\n/g, '\\a ');
+  return `url("${safe}")`;
+}
+
 let configGen = 0;
 async function applyConfig(c) {
   const gen = ++configGen;
@@ -93,7 +102,7 @@ async function applyConfig(c) {
   sprite.className = '';
   sprite.style.width = Math.round(a.cellWidth * s) + 'px';
   sprite.style.height = Math.round(a.cellHeight * s) + 'px';
-  sprite.style.backgroundImage = `url("${cfg.pet.dataUrl || cfg.pet.url}")`;
+  sprite.style.backgroundImage = cssUrl(cfg.pet.dataUrl || cfg.pet.url);
   sprite.style.backgroundSize = `${a.width * s}px auto`; // auto height: 8x9 and 8x11 (v2) sheets both keep their aspect
   const measured = cfg.normalizeSize === false ? {} : await measureRows(cfg.pet.dataUrl || cfg.pet.url, a);
   if (gen !== configGen) return;
@@ -173,6 +182,10 @@ function react(state, loops = 1) {
 
 // ---------- bubble ----------
 const LABEL = { waiting: 'Needs your decision', 'needs-reply': 'Asking you', failed: 'Failed', running: 'Working', stale: 'Stalled (T3 not running)', done: 'Finished', stopped: 'Stopped', idle: 'Quiet' };
+const VALID_STATES = new Set(Object.keys(LABEL));
+function safeState(state) {
+  return typeof state === 'string' && VALID_STATES.has(state) ? state : 'idle';
+}
 
 function esc(s) {
   return String(s || '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -182,11 +195,12 @@ function esc(s) {
 // Every listed row gets them: T3 applies a settle on a running thread when its turn ends.
 const QUICK = ['done', 'stopped', 'failed', 'needs-reply', 'running', 'stale', 'waiting'];
 function rowHtml(key, state, title, detail, label, machine) {
+  const st = safeState(state);
   const icons = window.ICONS || {};
-  const quick = QUICK.includes(state)
+  const quick = QUICK.includes(st)
     ? `<div class="qa"><button data-act="settle" title="Settle">${icons.check || '✓'}</button><button data-act="dismiss" title="Hide until it changes">${icons.eyeOff || '×'}</button></div>`
     : '';
-  return `<div class="row ${state}" data-thread="${esc(key)}"><span class="dot"></span><div class="txt">
+  return `<div class="row ${st}" data-thread="${esc(key)}"><span class="dot"></span><div class="txt">
       <span class="t">${esc(title)}</span>
       <span class="d">${esc(label)}${machine ? ' · ' + esc(machine) : ''}${detail ? ': ' + esc(detail) : ''}</span>
     </div>${quick}</div>`;
@@ -201,7 +215,7 @@ function renderSummary() {
   const active = snapshot.threads.filter(t => t.state !== 'idle' && !t.muted);
   if (!active.length) return `<div class="head"><span class="mood idle"></span>All caught up</div><div class="d solo">Nothing is running or waiting for you. Click me for the task list.</div>`;
   const multi = (snapshot.environments || []).length > 1;
-  const rows = active.slice(0, 3).map(t => rowHtml(t.key || t.id, t.state, t.title, t.detail, LABEL[t.state], multi && !t.isLocal ? t.envLabel : '')).join('');
+  const rows = active.slice(0, 3).map(t => rowHtml(t.key || t.id, t.state, t.title, t.detail, LABEL[safeState(t.state)], multi && !t.isLocal ? t.envLabel : '')).join('');
   const more = active.length > 3 ? `<div class="more">+${active.length - 3} more · click for all tasks</div>` : '';
   return `<div class="head"><span class="mood ${esc(mood.anim)}"></span>${esc(mood.label)}</div>${rows}${more}`;
 }
@@ -337,6 +351,12 @@ for (const el of [sprite, bubble]) {
     hideBubbleSoon();
   });
 }
+window.addEventListener('blur', () => {
+  if (drag) return;
+  hovering = false;
+  window.pet.mouse(false);
+  hideBubbleSoon();
+});
 
 let drag = null;
 sprite.addEventListener('pointerdown', e => {

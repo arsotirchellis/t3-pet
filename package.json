@@ -15,8 +15,11 @@
   },
   "license": "MIT",
   "devDependencies": {
-    "electron": "^45.4.1",
-    "electron-builder": "^26.18.0"
+    "electron": "45.6.1",
+    "electron-builder": "26.18.0"
+  },
+  "overrides": {
+    "cross-spawn": "^7.1.1"
   },
   "private": true,
   "author": "WinarG14",
@@ -38,7 +41,7 @@
     "mcp"
   ],
   "engines": {
-    "node": ">=20"
+    "node": ">=22.12.0"
   },
   "build": {
     "appId": "dev.t3pet.desktop",
@@ -50,10 +53,22 @@
     },
     "files": [
       "src/**/*",
-      "assets/**/*",
+      "assets/icon.png",
+      "assets/trayTemplate.png",
+      "assets/trayTemplate@2x.png",
+      "assets/pets/**/*",
       "package.json"
     ],
     "asar": true,
+    "electronFuses": {
+      "runAsNode": false,
+      "enableCookieEncryption": true,
+      "enableNodeOptionsEnvironmentVariable": false,
+      "enableNodeCliInspectArguments": false,
+      "enableEmbeddedAsarIntegrityValidation": true,
+      "onlyLoadAppFromAsar": true,
+      "loadBrowserProcessSpecificV8Snapshot": false
+    },
     "win": {
       "target": [
         {
@@ -76,7 +91,8 @@
       "runAfterFinish": true,
       "deleteAppDataOnUninstall": false,
       "installerIcon": "assets/icon.ico",
-      "uninstallerIcon": "assets/icon.ico"
+      "uninstallerIcon": "assets/icon.ico",
+      "include": "build/uninstaller.nsh"
     },
     "mac": {
       "target": [
@@ -91,7 +107,9 @@
       "icon": "assets/icon-1024.png",
       "category": "public.app-category.developer-tools",
       "identity": "-",
-      "hardenedRuntime": false,
+      "hardenedRuntime": true,
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.plist",
       "extendInfo": {
         "LSUIElement": true
       }

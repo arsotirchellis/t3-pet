@@ -35,17 +35,19 @@ Download the latest file from [Releases](https://github.com/WinarG14/t3-pet/rele
   Settings → Apps.
 - **macOS:** `T3-Pet-<version>-arm64.dmg` (Apple silicon) or `-x64.dmg` (Intel). Open it and drag
   **T3 Pet** to Applications. The app is ad-hoc signed but not notarized (no paid Apple Developer ID
-  yet), so the first time **right-click → Open**. T3 Pet runs in the menu bar (no Dock icon). When macOS
-  shows the *T3 Pet Notifications* banner, choose **Allow**.
+  yet), so on first launch macOS Gatekeeper will block it — open **System Settings → Privacy & Security**
+  and choose **Open Anyway** (on older macOS releases before Sequoia 15, **right-click → Open** also
+  works). T3 Pet runs in the menu bar (no Dock icon). When macOS shows the *T3 Pet Notifications* banner,
+  choose **Allow**.
 
 ### From source
 
-Needs [Node.js](https://nodejs.org) 20 or newer.
+Needs [Node.js](https://nodejs.org) 22.12 or newer.
 
 ```bash
 git clone https://github.com/WinarG14/t3-pet.git
 cd t3-pet
-npm install
+npm ci
 npm start
 ```
 
@@ -55,8 +57,9 @@ they land in `dist/`.
 Works on **Windows** and **macOS**. On first start T3 Pet asks T3 for a read-only sign-in (no prompt;
 see below) and greets you with **Scout**, the default pet.
 
-- **Windows:** the first start adds a *T3 Pet* Start Menu shortcut; Windows needs it to show
-  notifications under the app's name.
+- **Windows:** running from source adds a separate *T3 Pet (dev)* Start Menu shortcut
+  (`T3 Pet (dev).lnk`) so it never overwrites the installed app's *T3 Pet* shortcut; Windows needs a
+  Start Menu shortcut to show notifications under the app's name.
 - **macOS:** T3 Pet lives in the menu bar (no Dock icon). Its sign-ins and API keys are kept
   encrypted with a Keychain item named *T3 Pet Safe Storage*.
   - **Keychain prompt after an update.** The macOS build is ad-hoc signed (free signing, no Apple
@@ -75,8 +78,9 @@ To start it with your computer: Settings → *Start when I sign in*. On macOS, w
 this adds `~/Library/LaunchAgents/dev.t3pet.desktop.plist`, and macOS shows a one-time
 "App Background Activity" notice for *Electron*. Turn the setting off to remove the file.
 
-Lost the pet? Click the paw in the panel's header, or Settings → *Bring pet back* (also in the tray /
-menu bar menu).
+Lost the pet? The paw button in the panel's header toggles showing or hiding the pet; **Settings →
+Bring pet back** (also in the tray / menu bar menu) moves it back to the bottom-right corner and
+rebuilds its window.
 
 ## Connect to T3 and your other machines
 
@@ -130,9 +134,10 @@ threads by the schedule's own thread, or by the schedule's project and title.
 
 ## Thread actions
 
-*Settle*, *mark unread* and *snooze* change thread state, and T3 only lets a caller organize threads that
-run at or below the caller's own access level. Most threads run at full access, so the pet needs a
-**full-access** sign-in for these. Turn it on in Settings → *Thread actions*. T3 Pet then:
+Thread actions let you organize threads directly from the pet and panel. T3 only lets a caller organize
+threads that run at or below the caller's own access level, and most threads run at full access, so the
+pet needs a **full-access** sign-in for these. Turn it on in Settings → *Thread actions* (you will be
+asked to confirm in an OS confirmation dialog first). T3 Pet then:
 
 1. asks the owner CLI for a 5-minute setup session,
 2. mints a one-time approval code for **T3 Pet (actions)** and signs in through T3's MCP OAuth flow,
@@ -140,7 +145,9 @@ run at or below the caller's own access level. Most threads run at full access, 
 
 The sign-in lasts 30 days and appears in T3 → Settings → Sharing & access. A full-access token can also
 start threads and run commands, so it never leaves the app's main process, is stored encrypted, and the
-panel can only send the fixed actions listed above. *Turn off* revokes it.
+pet only allows the fixed `t3_thread_organize` actions (`settle`, `unsettle`, `mark unread`, `snooze`,
+`pin`/`unpin`) plus local `hide/dismiss` (which hides a thread from the pet until its run changes
+without writing to T3). *Turn off* revokes it.
 
 ## Pets
 
@@ -203,9 +210,29 @@ tools/                 checks, probes, icon generator
 
 ## Privacy
 
-- Everything stays on your machines. T3 Pet talks only to your local T3 server (which relays to your
-  linked environments) and, only when you hatch a pet with them, to FAL or Venice.
+- For thread watching, T3 Pet talks only to your local T3 server (which relays to your linked
+  environments).
+- When you hatch a pet, **Codex** (default) sends your prompt and any selected reference image through
+  your Codex CLI (`workspace-write` sandbox scoped to the pet run folder) to OpenAI's Codex backend;
+  **FAL** uploads any selected reference image to FAL's CDN before calling its image API; and **Venice**
+  sends your prompt and reference image to Venice's image API.
 - It writes nothing to T3 except the thread actions you click, and the sign-ins described above.
+
+## Uninstall & revoke access
+
+1. **Revoke T3 sessions:** Open T3 Code → **Settings → Sharing & access** and revoke
+   **T3 Pet (read-only)** and (if enabled) **T3 Pet (actions)**.
+2. **Windows:** Uninstall T3 Pet from **Settings → Apps**. The uninstaller attempts silent T3 session
+   cleanup if `%USERPROFILE%\.t3\bin\t3.cmd` is present and prompts whether to delete `%APPDATA%\T3 Pet`
+   (removing DPAPI-encrypted `settings.json`, logs, and `pet-runs/`). If you ran from source, you can
+   also remove `%APPDATA%\Microsoft\Windows\Start Menu\Programs\T3 Pet (dev).lnk`.
+3. **macOS:** Quit T3 Pet and drag **T3 Pet.app** to the Trash. To remove local credentials, settings,
+   and startup files:
+   - Delete the **T3 Pet Safe Storage** Keychain item in Keychain Access (or run
+     `security delete-generic-password -s "T3 Pet Safe Storage"`).
+   - Remove `~/Library/Application Support/T3 Pet`.
+   - If you enabled *Start when I sign in* while running from source, remove
+     `~/Library/LaunchAgents/dev.t3pet.desktop.plist`.
 
 ## Credits
 

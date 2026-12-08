@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+          - windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: JS syntax check
+        shell: bash
+        run: |
+          for f in src/*.js src/renderer/*.js tools/*.js; do
+            node --check "$f"
+          done
+
+      - name: Run self-checks
+        run: node tools/check.js
+
+      - name: Audit lockfile (critical)
+        run: npm audit --package-lock-only --audit-level=critical

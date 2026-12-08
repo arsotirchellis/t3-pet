@@ -46,6 +46,40 @@ let atlas = null;
 let petCfg = null;
 let avatar = null;
 let emptyPet = null;
+let petSprites = [];
+let panelVisible = !document.hidden;
+let renderTimer = null;
+
+function startRenderTimer() {
+  if (renderTimer) return;
+  renderTimer = setInterval(render, 30000);
+}
+function stopRenderTimer() {
+  if (!renderTimer) return;
+  clearInterval(renderTimer);
+  renderTimer = null;
+}
+function setPanelVisible(visible) {
+  const next = !!visible;
+  if (next === panelVisible) return;
+  panelVisible = next;
+  if (panelVisible) {
+    if (avatar) avatar.play('idle', { rest: 2600 });
+    if (emptyPet) emptyPet.play('waving', { speed: 1.3, rest: 2400 });
+    startRenderTimer();
+    render();
+    if (!document.querySelector('[data-view="settings"]').hidden) {
+      renderConnection();
+      renderMuted();
+    }
+  } else {
+    if (avatar) avatar.stop();
+    if (emptyPet) emptyPet.stop();
+    for (const s of petSprites) { s.stop(); s.frame(0, 'idle'); }
+    stopRenderTimer();
+  }
+}
+
 function applyPet(cfg) {
   const hadAtlas = !!atlas;
   petCfg = cfg;
@@ -56,9 +90,11 @@ function applyPet(cfg) {
   avatar = emptyPet = null;
   if (cfg.pet) {
     avatar = new MiniSprite($('#avatar'), { url: cfg.pet.dataUrl || cfg.pet.url, atlas, scale: 0.22 });
-    avatar.play('idle', { rest: 2600 });
     emptyPet = new MiniSprite($('#emptyPet'), { url: cfg.pet.dataUrl || cfg.pet.url, atlas, scale: 0.55 });
-    emptyPet.play('waving', { speed: 1.3, rest: 2400 });
+    if (panelVisible) {
+      avatar.play('idle', { rest: 2600 });
+      emptyPet.play('waving', { speed: 1.3, rest: 2400 });
+    }
   }
   if (!hadAtlas && atlas && lastPetsData) initPetCardSprites(lastPetsData);
 }
@@ -79,6 +115,10 @@ showTab(params.get('tab') || 'tasks');
 
 // ---------- tasks ----------
 const LABEL = { waiting: 'Needs your decision', 'needs-reply': 'Asking you', failed: 'Failed', running: 'Working', stale: 'Stalled', done: 'Finished', stopped: 'Stopped', idle: 'Quiet' };
+const VALID_STATES = new Set(Object.keys(LABEL));
+function safeState(state) {
+  return typeof state === 'string' && VALID_STATES.has(state) ? state : 'idle';
+}
 const GROUPS = [
   { name: 'Needs you', states: ['waiting', 'needs-reply'], chip: 'need' },
   { name: 'Failed', states: ['failed'], chip: 'fail' },
@@ -92,7 +132,9 @@ let actionsHint = false;
 
 function ago(iso) {
   if (!iso) return '';
-  const m = Math.round((Date.now() - Date.parse(iso)) / 60000);
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return '';
+  const m = Math.round((Date.now() - ts) / 60000);
   if (m < 1) return 'just now';
   if (m < 60) return `${m} min ago`;
   const h = Math.round(m / 60);
@@ -109,16 +151,17 @@ function stepsHtml(steps) {
 
 /** The parts of a task card. Kept separate so a refresh can update a card in place (see patchList). */
 function taskParts(t, multiEnv) {
+  const st = safeState(t.state);
   const machine = multiEnv ? `<span class="machine">${ico('monitor')}${esc(t.isLocal ? THIS_MACHINE : t.envLabel)}</span>` : '';
   // Only offer what T3 accepts for this state: a running thread has no finished run to settle or mark unread.
-  const finished = ['done', 'stopped', 'failed', 'needs-reply', 'idle'].includes(t.state);
+  const finished = ['done', 'stopped', 'failed', 'needs-reply', 'idle'].includes(st);
   const canMute = !!(t.muted || t.scheduleKey || t.projectKey);
   const acts = [
     ['open', 'external', 'Open in T3'],
     ['settle', 'check', finished ? 'Settle (mark as handled)' : 'Settle when this turn ends'],
     ...(finished ? [['mark_unread', 'unread', 'Mark unread']] : []),
     ['snooze', 'snooze', 'Snooze for 1 hour'],
-    ...(t.state !== 'idle' && !t.muted ? [['dismiss', 'eyeOff', 'Hide from the pet until it changes']] : []),
+    ...(st !== 'idle' && !t.muted ? [['dismiss', 'eyeOff', 'Hide from the pet until it changes']] : []),
     ...(canMute ? [
       t.muted
         ? ['unmute', 'bell', `Unmute ${t.mutedBy === 'schedule' ? `schedule “${t.scheduleTitle}”` : `project “${t.project || 'this project'}”`}`]
@@ -126,10 +169,10 @@ function taskParts(t, multiEnv) {
     ] : []),
   ];
   return {
-    cls: `task ${t.state}`,
-    ic: `<div class="ic ${['running', 'waiting', 'needs-reply'].includes(t.state) ? 'pulse' : ''}">${ico(STATE_ICON[t.state] || 'dot')}</div>`,
+    cls: `task ${st}`,
+    ic: `<div class="ic ${['running', 'waiting', 'needs-reply'].includes(st) ? 'pulse' : ''}">${ico(STATE_ICON[st] || 'dot')}</div>`,
     body: `<div class="t">${esc(t.title)}</div>
-      <div class="meta">${t.muted ? '<span class="mtag">Muted</span>' : ''}<span>${LABEL[t.state]}</span>${t.project ? `<span>· ${esc(t.project)}</span>` : ''}<span>· ${ago(t.completedAt || t.updatedAt)}</span>${machine}</div>
+      <div class="meta">${t.muted ? '<span class="mtag">Muted</span>' : ''}<span>${LABEL[st]}</span>${t.project ? `<span>· ${esc(t.project)}</span>` : ''}<span>· ${ago(t.completedAt || t.updatedAt)}</span>${machine}</div>
       ${t.detail ? `<div class="detail">${esc(t.detail)}</div>` : ''}
       ${stepsHtml(t.steps)}`,
     acts: acts.map(([a, i, title]) => `<button data-act="${a}" title="${esc(title)}" aria-label="${esc(title)}">${ico(i)}</button>`).join(''),
@@ -264,9 +307,11 @@ async function setupAction(btn) {
 }
 document.addEventListener('click', e => { const b = e.target.closest('[data-setup]'); if (b) setupAction(b); });
 
-window.pet.onTasks(p => { last = p; render(); });
-window.pet.tasks().then(p => { if (p && p.snapshot) { last = p; render(); } });
-setInterval(render, 30000);
+window.pet.onTasks(p => { last = p; if (panelVisible) render(); });
+window.pet.tasks().then(p => { if (p && p.snapshot) { last = p; if (panelVisible) render(); } });
+if (panelVisible) startRenderTimer();
+document.addEventListener('visibilitychange', () => setPanelVisible(!document.hidden));
+if (window.pet.onPanelVisibility) window.pet.onPanelVisibility(v => setPanelVisible(v && v.visible));
 
 $('#chips').addEventListener('click', e => {
   const chip = e.target.closest('[data-filter]');
@@ -318,8 +363,9 @@ async function muteAction(key, act) {
   }
 }
 function every(ms) {
-  if (!ms) return '';
-  const m = Math.round(ms / 60000);
+  const num = Number(ms);
+  if (!Number.isFinite(num) || num <= 0) return '';
+  const m = Math.round(num / 60000);
   if (m < 60) return `every ${m} min`;
   if (m % 1440 === 0) return m === 1440 ? 'every day' : `every ${m / 1440} days`;
   return m % 60 ? `every ${(m / 60).toFixed(1)} h` : `every ${m / 60} h`;
@@ -386,7 +432,6 @@ $('#bannerEnable').addEventListener('click', async () => {
 });
 
 // ---------- pets ----------
-let petSprites = [];
 let lastPetsData = null;
 let petsLoadGen = 0;
 function initPetCardSprites(d) {
@@ -421,7 +466,7 @@ async function loadPets(data) {
     </div>`).join('') + `<div class="pet-card new" id="newPet">${ico('plus')}<div class="name">New pet</div></div>`;
   grid.querySelectorAll('.pet-card[data-id]').forEach(card => {
     card.addEventListener('mouseenter', () => {
-      if (card._sprite) card._sprite.play('waving', { speed: 1.1, rest: 600 });
+      if (panelVisible && card._sprite) card._sprite.play('waving', { speed: 1.1, rest: 600 });
     });
     card.addEventListener('mouseleave', () => {
       if (card._sprite) { card._sprite.stop(); card._sprite.frame(0, 'idle'); }
@@ -479,7 +524,14 @@ async function renderBuilder(st) {
   if (r && r.ok) {
     const url = r.contactSheet ? await window.pet.fileUrl(r.contactSheet) : null;
     if (gen !== builderRenderGen) return;
-    $('#bResult').innerHTML = `<p><strong>${esc(r.petId)}</strong> hatched with ${esc(r.provider)}. <button class="btn ghost small" id="usePet">Use it now</button></p>${url ? `<img alt="Every pose of the new pet" src="${url}">` : ''}`;
+    const box = $('#bResult');
+    box.innerHTML = `<p><strong>${esc(r.petId)}</strong> hatched with ${esc(r.provider)}. <button class="btn ghost small" id="usePet">Use it now</button></p>`;
+    if (url) {
+      const img = document.createElement('img');
+      img.alt = 'Every pose of the new pet';
+      img.src = url;
+      box.appendChild(img);
+    }
     $('#usePet').addEventListener('click', () => window.pet.setPet(r.petId));
   } else if (r && !r.ok) {
     $('#bResult').innerHTML = `<p style="color:var(--fail)">${esc(r.error)}</p>`;
@@ -561,7 +613,7 @@ function renderConnection() {
   conn._h = html;
   if (open) conn.querySelector('.howto').open = true;
 }
-window.pet.onTasks(() => { if (!document.querySelector('[data-view="settings"]').hidden) { renderConnection(); renderMuted(); } });
+window.pet.onTasks(() => { if (panelVisible && !document.querySelector('[data-view="settings"]').hidden) { renderConnection(); renderMuted(); } });
 async function save(patch) {
   S = await window.pet.setSettings(patch);
   $('#saved').textContent = 'Saved ' + new Date().toLocaleTimeString();

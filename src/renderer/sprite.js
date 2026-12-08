@@ -1,5 +1,14 @@
 // Tiny Codex-atlas animator for small previews (panel avatar, pet cards, empty state).
 // Usage: const s = new MiniSprite(el, { url, atlas, scale }); s.play('idle'); s.stop();
+function cssUrl(url) {
+  const safe = String(url || '')
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\r/g, '\\d ')
+    .replace(/\n/g, '\\a ');
+  return `url("${safe}")`;
+}
+
 class MiniSprite {
   constructor(el, { url, atlas, scale = 0.3 }) {
     this.el = el;
@@ -8,7 +17,7 @@ class MiniSprite {
     this.timer = null;
     el.style.width = `${Math.round(atlas.cellWidth * scale)}px`;
     el.style.height = `${Math.round(atlas.cellHeight * scale)}px`;
-    el.style.backgroundImage = `url("${url}")`;
+    el.style.backgroundImage = cssUrl(url);
     el.style.backgroundSize = `${atlas.width * scale}px auto`; // auto height: 8x9 and 8x11 (v2) sheets
     el.style.backgroundRepeat = 'no-repeat';
     this.frame(0, 'idle');

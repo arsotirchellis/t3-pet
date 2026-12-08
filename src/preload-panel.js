@@ -22,6 +22,7 @@ contextBridge.exposeInMainWorld('pet', {
   disableActions: () => ipcRenderer.invoke('actions:disable'),
   // panel
   onTab: fn => on('panel:tab', fn),
+  onPanelVisibility: fn => on('panel:visibility', fn),
   pin: pinned => ipcRenderer.send('panel:pin', !!pinned),
   close: () => ipcRenderer.send('panel:close'),
   petVisibility: () => ipcRenderer.invoke('pet:visibility'),

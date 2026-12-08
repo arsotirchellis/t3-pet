@@ -268,8 +268,9 @@ function petLog(event, detail = '') {
     const file = path.join(USER_DIR, 'pet-events.log');
     const st = fs.existsSync(file) ? fs.statSync(file) : null;
     if (st && st.size > 256 * 1024) fs.renameSync(file, file + '.old'); // keep it small
-    fs.appendFileSync(file, `${new Date().toISOString()} ${event}${detail ? ' ' + detail : ''}
-`);
+    const safeEvent = String(event || '').replace(/[\r\n]+/g, ' ');
+    const safeDetail = detail ? String(detail).replace(/[\r\n]+/g, ' ') : '';
+    fs.appendFileSync(file, `${new Date().toISOString()} ${safeEvent}${safeDetail ? ' ' + safeDetail : ''}\n`);
   } catch {}
 }
 
@@ -450,7 +451,14 @@ function openPanel(tab = 'tasks') {
     },
   });
   panelWin = win;
-  win.setAlwaysOnTop(true, 'floating');
+  if (IS_MAC) {
+    win.setAlwaysOnTop(true, 'screen-saver');
+    win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  } else {
+    win.setAlwaysOnTop(true, 'floating');
+  }
+  win.on('show', () => send(win, 'panel:visibility', { visible: true }));
+  win.on('hide', () => send(win, 'panel:visibility', { visible: false }));
   if (process.env.T3PET_DEBUG) {
     win.webContents.on('console-message', (e) => console.log('[panel]', e.level, e.message, e.sourceId ? `${path.basename(e.sourceId)}:${e.lineNumber}` : ''));
     win.on('blur', () => console.log('[panel] blur'));
@@ -757,7 +765,11 @@ onIpc('t3:openThread', 'either', (_e, key) => { if (typeof key === 'string') ope
 onIpc('panel:pin', 'panel', (_e, pinned) => { panelPinned = !!pinned; });
 onIpc('panel:close', 'panel', () => { if (panelWin && !panelWin.isDestroyed()) panelWin.hide(); });
 handleIpc('pet:visibility', 'panel', () => ({ visible: petVisible() }));
-handleIpc('pet:setVisible', 'panel', (_e, show, source) => { setPetVisible(!!show, typeof source === 'string' ? source.slice(0, 40) : 'panel'); return { visible: petVisible() }; });
+handleIpc('pet:setVisible', 'panel', (_e, show, source) => {
+  const cleanSource = typeof source === 'string' ? source.replace(/[\r\n]+/g, ' ').trim().slice(0, 40) : '';
+  setPetVisible(!!show, cleanSource || 'panel');
+  return { visible: petVisible() };
+});
 handleIpc('pet:reset', 'panel', () => { resetPet(); return { visible: !settings.petHidden }; });
 handleIpc('thread:action', 'either', async (_e, req) => {
   const { key, action } = req || {};
@@ -989,8 +1001,9 @@ function setLoginItem(on) {
 // Windows shows toasts reliably for an unpackaged app only with a Start Menu shortcut carrying our app id.
 function ensureWindowsShortcut() {
   if (!IS_WIN || app.isPackaged) return; // the installer creates its own shortcut with the same app id
+  if (!process.env.APPDATA) return;
   // A separate "(dev)" shortcut, so running from source never overwrites the installed app's shortcut.
-  const lnk = path.join(process.env.APPDATA || '', 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'T3 Pet (dev).lnk');
+  const lnk = path.join(process.env.APPDATA, 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'T3 Pet (dev).lnk');
   try {
     shell.writeShortcutLink(lnk, fs.existsSync(lnk) ? 'replace' : 'create', {
       target: process.execPath,
