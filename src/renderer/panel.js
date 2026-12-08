@@ -112,15 +112,18 @@ function taskParts(t, multiEnv) {
   const machine = multiEnv ? `<span class="machine">${ico('monitor')}${esc(t.isLocal ? THIS_MACHINE : t.envLabel)}</span>` : '';
   // Only offer what T3 accepts for this state: a running thread has no finished run to settle or mark unread.
   const finished = ['done', 'stopped', 'failed', 'needs-reply', 'idle'].includes(t.state);
+  const canMute = !!(t.muted || t.scheduleKey || t.projectKey);
   const acts = [
     ['open', 'external', 'Open in T3'],
     ['settle', 'check', finished ? 'Settle (mark as handled)' : 'Settle when this turn ends'],
     ...(finished ? [['mark_unread', 'unread', 'Mark unread']] : []),
     ['snooze', 'snooze', 'Snooze for 1 hour'],
     ...(t.state !== 'idle' && !t.muted ? [['dismiss', 'eyeOff', 'Hide from the pet until it changes']] : []),
-    t.muted
-      ? ['unmute', 'bell', `Unmute ${t.mutedBy === 'schedule' ? `schedule “${t.scheduleTitle}”` : `project “${t.project || 'this project'}”`}`]
-      : ['mute', 'bellOff', t.scheduleKey ? `Mute schedule “${t.scheduleTitle}” (no notifications)` : `Mute project “${t.project || 'this project'}” (no notifications)`],
+    ...(canMute ? [
+      t.muted
+        ? ['unmute', 'bell', `Unmute ${t.mutedBy === 'schedule' ? `schedule “${t.scheduleTitle}”` : `project “${t.project || 'this project'}”`}`]
+        : ['mute', 'bellOff', t.scheduleKey ? `Mute schedule “${t.scheduleTitle}” (no notifications)` : `Mute project “${t.project || 'this project'}” (no notifications)`],
+    ] : []),
   ];
   return {
     cls: `task ${t.state}`,
@@ -300,14 +303,17 @@ async function setMuted(kind, key, on) {
 }
 async function muteAction(key, act) {
   const t = last && last.snapshot && (last.snapshot.threads || []).find(x => x.key === key);
-  if (!t) return;
+  if (!t || (!t.scheduleKey && !t.projectKey)) return;
   if (act === 'mute') {
     if (t.scheduleKey) await setMuted('schedules', t.scheduleKey, true);
-    else await setMuted('projects', t.projectKey, true);
+    else if (t.projectKey) await setMuted('projects', t.projectKey, true);
+    else return;
     say(`Muted ${t.scheduleKey ? `“${t.scheduleTitle}”` : `“${t.project || 'this project'}”`}. It stays under Recent quiet threads; unmute it there or in Settings.`, 'ok');
   } else {
-    if (t.mutedBy === 'schedule') await setMuted('schedules', t.scheduleKey, false);
-    else await setMuted('projects', t.projectKey, false);
+    if (t.mutedBy === 'schedule' && t.scheduleKey) await setMuted('schedules', t.scheduleKey, false);
+    else if (t.projectKey) await setMuted('projects', t.projectKey, false);
+    else if (t.scheduleKey) await setMuted('schedules', t.scheduleKey, false);
+    else return;
     say('Unmuted', 'ok');
   }
 }

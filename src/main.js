@@ -72,9 +72,12 @@ let petUnresponsiveTimer = null;
 let petCrashTimes = [];
 let tray = null;
 let snapshot = null;
+let lastGoodSnapshot = null;
+let consecutivePollErrors = 0;
 let pollTimer = null;
 let polling = false;
 let pollPromise = null;
+let repollRequested = false;
 let mutedUntil = 0;
 
 function loadSettings() {
@@ -523,6 +526,11 @@ const EVENT_TEXT = {
 };
 
 // ---------------- polling ----------------
+function requestPoll() {
+  if (polling) { repollRequested = true; return; }
+  poll();
+}
+
 async function poll() {
   if (polling) return;
   polling = true;
@@ -530,24 +538,40 @@ async function poll() {
   pollPromise = new Promise(r => { finished = r; });
   try {
     const next = await tasks.snapshot();
-    const events = watcher.diffSnapshots(snapshot, next);
-    snapshot = next;
-    const mood = watcher.petMood(next);
-    const payload = {
-      snapshot: next,
-      mood,
-      events: events.map(e => ({ kind: e.kind, key: e.thread.key, title: e.thread.title, detail: e.thread.detail, envLabel: e.thread.isLocal ? '' : e.thread.envLabel })),
-    };
-    send(petWin, 'tasks:update', payload);
-    send(panelWin, 'tasks:update', payload);
-    updateTray(mood);
-    if (Date.now() >= mutedUntil) {
-      for (const e of events) {
-        if (!settings.notify[e.kind]) continue;
-        const [title, body] = EVENT_TEXT[e.kind](e.thread);
-        const envId = e.thread.envId || localEnvironmentId();
-        const threadId = e.thread.id;
-        toast(e.thread.isLocal ? title : `${title} (${e.thread.envLabel})`, body, () => openThreadTarget(envId, threadId));
+    if (next && next.ok) {
+      consecutivePollErrors = 0;
+      const events = watcher.diffSnapshots(lastGoodSnapshot, next);
+      lastGoodSnapshot = next;
+      snapshot = next;
+      const mood = watcher.petMood(next);
+      const payload = {
+        snapshot: next,
+        mood,
+        events: events.map(e => ({ kind: e.kind, key: e.thread.key, title: e.thread.title, detail: e.thread.detail, envLabel: e.thread.isLocal ? '' : e.thread.envLabel })),
+      };
+      send(petWin, 'tasks:update', payload);
+      send(panelWin, 'tasks:update', payload);
+      updateTray(mood);
+      if (Date.now() >= mutedUntil) {
+        for (const e of events) {
+          if (!settings.notify[e.kind]) continue;
+          const [title, body] = EVENT_TEXT[e.kind](e.thread);
+          const envId = e.thread.envId || localEnvironmentId();
+          const threadId = e.thread.id;
+          toast(e.thread.isLocal ? title : `${title} (${e.thread.envLabel})`, body, () => openThreadTarget(envId, threadId));
+        }
+      }
+    } else {
+      consecutivePollErrors++;
+      if (consecutivePollErrors >= 3) lastGoodSnapshot = null;
+      const suppressTransientBusy = !!(next && next.busy && lastGoodSnapshot && consecutivePollErrors < 2);
+      if (!suppressTransientBusy) {
+        snapshot = next;
+        const mood = watcher.petMood(next);
+        const payload = { snapshot: next, mood, events: [] };
+        send(petWin, 'tasks:update', payload);
+        send(panelWin, 'tasks:update', payload);
+        updateTray(mood);
       }
     }
   } catch (e) {
@@ -555,12 +579,17 @@ async function poll() {
   } finally {
     polling = false;
     finished();
+    if (repollRequested) {
+      repollRequested = false;
+      setImmediate(() => { if (!app.isQuitting) poll(); });
+    }
   }
 }
 
 /** Poll now, after any poll that is already running (a click on "Check again" must not be skipped). */
 async function pollNow() {
   while (polling && pollPromise) await pollPromise.catch(() => {}); // the running poll ends (its calls time out)
+  repollRequested = false;
   // Reset right before our own poll, so a poll that was already running cannot refill the caches first.
   t3.resetBackoff();
   tasks.refreshRemotes();
@@ -569,7 +598,7 @@ async function pollNow() {
 
 function startPolling() {
   clearInterval(pollTimer);
-  poll();
+  requestPoll();
   pollTimer = setInterval(poll, Math.max(1500, settings.pollMs || 3000));
 }
 
@@ -734,7 +763,7 @@ handleIpc('thread:action', 'either', async (_e, req) => {
   const { key, action } = req || {};
   try {
     await tasks.act(String(key), String(action));
-    poll();
+    requestPoll();
     return { ok: true };
   } catch (e) {
     return { ok: false, error: e.message, needsActions: e.code === 'actions_off' };

@@ -7,8 +7,22 @@ const ACTIVE = new Set(['preparing', 'queued', 'starting', 'running']);
 const UNREAD_WINDOW_MS = 30 * 60e3; // T3 marks a finished thread read on its own 30 minutes after it completes
 const READ_TTL_MS = 15e3;           // refresh a running thread's last message at most this often
 const MAX_READS_PER_POLL = 6;
+const REMOTE_STALE_MAX_MS = 5 * 60e3;
+const TRANSIENT_MCP_CODES = new Set(['unreachable', 'rpc', 'bad_reply', 'session']);
 
 const REQUEST_TYPES = new Set(['approval_request', 'user_input_request', 'secret_request', 'link_request']);
+
+function isEnvHealthy(env) {
+  return !!(env && (env.isLocal || (env.status === 'reachable' && !env.error)));
+}
+
+function isReadFresh(c, t, now = Date.now()) {
+  return !!(c && c.runId === t.runId && c.status === t.status && (
+    ACTIVE.has(t.status)
+      ? now - c.at < READ_TTL_MS
+      : (t.status === 'waiting' ? c.updatedAt === t.updatedAt : true)
+  ));
+}
 
 /**
  * Pure state rule, exported for tests.
@@ -25,14 +39,19 @@ function deriveState(t, x = {}) {
   if (ACTIVE.has(t.status)) {
     return { state: 'running', detail: x.lastText ? watcher.clip(watcher.lastParagraph(x.lastText), 140) : '' };
   }
-  const finished = ['completed', 'failed', 'interrupted', 'cancelled', 'rolled_back'].includes(t.status);
+  const finished = ['completed', 'failed', 'interrupted', 'cancelled', 'canceled', 'rolled_back'].includes(t.status);
   if (!finished) return { state: 'idle', detail: x.lastText ? watcher.needLine(x.lastText) : '' };
   const doneAt = t.completedAt || t.updatedAt;
+  const doneAtTs = watcher.parseTs(doneAt);
   let unseen;
   if (x.dismissedRunId && x.dismissedRunId === t.runId) unseen = false;
-  else if (x.visitedAt !== undefined) unseen = !x.visitedAt || x.visitedAt < doneAt;
-  else unseen = Date.parse(doneAt) > now - UNREAD_WINDOW_MS;
-  if (unseen && Date.parse(doneAt) < now - 24 * 3600e3) unseen = false;
+  else if (x.visitedAt !== undefined) {
+    const visitedTs = watcher.parseTs(x.visitedAt);
+    unseen = doneAtTs > 0 && (visitedTs === 0 || visitedTs < doneAtTs);
+  } else {
+    unseen = doneAtTs > now - UNREAD_WINDOW_MS;
+  }
+  if (unseen && doneAtTs < now - 24 * 3600e3) unseen = false;
   const detail = x.lastText ? watcher.needLine(x.lastText) : '';
   if (!unseen) return { state: 'idle', detail };
   if (t.status === 'failed') return { state: 'failed', detail: detail || 'The run failed.' };
@@ -75,14 +94,19 @@ class TaskSource {
     this.log = log;
     this.envs = null;
     this.envsAt = 0;
-    this.remote = new Map();     // envId -> { at, threads, error }
-    this.projects = new Map();   // envKey -> { at, names: Map }
-    this.reads = new Map();      // thread key -> cached read
-    this.dismissed = new Map();  // thread key -> 'runId|status' hidden in the pet until that changes
+    this.remote = new Map();          // envId -> { at, fetchedAt, retryAfter, failCount, lastError, threads, gen }
+    this.projects = new Map();        // envKey -> { at, names: Map }
+    this.reads = new Map();           // thread key -> cached read
+    this.dismissed = new Map();       // thread key -> 'runId|status' hidden in the pet until that changes
     this.last = null;
-    this.firstSeen = new Map(); // envId -> when the pet first listed that machine's threads
-    this.schedules = new Map(); // envKey -> { at, tasks } (T3 scheduled tasks, for muting)
-    this.scheduleOf = new Map(); // thread key -> { scheduleKey, scheduleTitle }: last match, for offline use
+    this.firstSeen = new Map();       // envId -> when the pet first listed that machine's threads
+    this.seenHealthyEnvs = new Set(); // envs that were healthy (or short-hiccup cached) on the previous MCP snapshot
+    this.provisionalKeys = new Set(); // unread candidate keys from freshly-healthy envs
+    this.transientMcpFails = 0;       // consecutive brief local MCP failures while recent MCP snapshot exists
+    this.lastLocalVisits = null;      // last successful local visits Map (fallback on transient SQLITE_BUSY)
+    this.remoteGen = 0;               // bumped on act() and refreshRemotes() to discard stale in-flight polls
+    this.schedules = new Map();       // envKey -> { at, retryAfter, valid, tasks } (T3 scheduled tasks, for muting)
+    this.scheduleOf = new Map();      // thread key -> { scheduleKey, scheduleTitle }: last match, for offline use
   }
 
   async environments() {
@@ -102,44 +126,53 @@ class TaskSource {
     if (c && Date.now() - c.at < 5 * 60e3) return c.names;
     const names = new Map();
     try {
-      const r = await this.client.call('t3_project_list', { ...(isLocal ? {} : { environmentId: envId }), limit: 100 });
+      const r = await this.client.call('t3_project_list', { ...(isLocal ? {} : { environmentId: envId }), limit: 200 });
       for (const p of r.projects || []) names.set(p.projectId || p.id, p.title || p.name || '');
+      this.projects.set(k, { at: Date.now(), names });
+      return names;
     } catch (e) {
       if (c) return c.names;
+      return names;
     }
-    this.projects.set(k, { at: Date.now(), names });
-    return names;
   }
 
   /** T3's scheduled tasks on one machine (cached 5 minutes). Used to mute automation threads. */
   async scheduleList(envId, isLocal) {
     const k = isLocal ? 'local' : envId;
     const c = this.schedules.get(k);
-    if (c && Date.now() - c.at < 5 * 60e3) return c.tasks;
-    let tasks = c ? c.tasks : [];
+    const now = Date.now();
+    if (c && c.valid && now - c.at < 5 * 60e3) return { ok: true, tasks: c.tasks };
+    if (c && c.retryAfter && now < c.retryAfter) return { ok: false, tasks: c.valid ? c.tasks : null };
     try {
       const r = await this.client.call('list_scheduled_tasks', isLocal ? {} : { environmentId: envId });
-      tasks = r.tasks || [];
+      const tasks = r.tasks || [];
+      this.schedules.set(k, { at: Date.now(), retryAfter: 0, valid: true, tasks });
+      return { ok: true, tasks };
     } catch (e) {
       this.log(`Could not list scheduled tasks: ${e.message}`);
+      this.schedules.set(k, {
+        at: c && c.valid ? c.at : 0,
+        retryAfter: Date.now() + 30_000,
+        valid: !!(c && c.valid),
+        tasks: c && c.valid ? c.tasks : null,
+      });
+      return { ok: false, tasks: c && c.valid ? c.tasks : null };
     }
-    this.schedules.set(k, { at: Date.now(), tasks });
-    return tasks;
   }
 
   async listThreads(envId, isLocal) {
-    const r = await this.client.call('t3_thread_list', { ...(isLocal ? {} : { environmentId: envId }), allProjects: true, includeSubagents: false, limit: 40 });
+    const r = await this.client.call('t3_thread_list', { ...(isLocal ? {} : { environmentId: envId }), allProjects: true, includeSubagents: false, limit: 100 });
     return r.threads || [];
   }
 
   /** Latest assistant text (and pending request for waiting threads), cached and throttled. */
   async readThread(t) {
+    if (!t || t.child || t.delegated || /^thread:(subagent|delegated-task)/.test(String(t.id || ''))) {
+      return null;
+    }
     const key = t.key;
     const c = this.reads.get(key);
-    const fresh = c && c.runId === t.runId && c.status === t.status && (
-      ACTIVE.has(t.status) ? Date.now() - c.at < READ_TTL_MS : c.updatedAt === t.updatedAt || !ACTIVE.has(t.status)
-    );
-    if (fresh) return c;
+    if (isReadFresh(c, t)) return c;
     const view = t.status === 'waiting' ? 'activity' : 'messages';
     const r = await this.client.call('t3_thread_read', {
       ...(t.isLocal ? {} : { environmentId: t.envId }),
@@ -161,6 +194,9 @@ class TaskSource {
   }
 
   normalize(raw, env) {
+    const isChild = watcher.isChildThread(raw.threadId, raw)
+      || (!!raw.parentThreadId && raw.relationshipToParent !== 'fork');
+    const isDelegated = !!raw.delegatedFrom || /^thread:delegated-task/.test(String(raw.threadId || ''));
     return {
       key: `${env.id}/${raw.threadId}`,
       id: raw.threadId,
@@ -177,10 +213,57 @@ class TaskSource {
       pinned: !!raw.pinned,
       blocked: !!raw.blockedOnThreadWait || (raw.pendingBackgroundTasks || []).length > 0,
       // A fork is a thread of its own that the user works in; only sub-tasks are children.
-      child: !!raw.parentThreadId && raw.relationshipToParent !== 'fork',
-      delegated: !!raw.delegatedFrom,
+      child: isChild,
+      delegated: isDelegated,
       byUser: raw.createdBy === 'user',
     };
+  }
+
+  pruneCaches(candidateKeys, envIds) {
+    for (const id of [...this.remote.keys()]) if (!envIds.has(id)) this.remote.delete(id);
+    for (const k of [...this.projects.keys()]) if (k !== 'local' && !envIds.has(k)) this.projects.delete(k);
+    for (const k of [...this.schedules.keys()]) if (k !== 'local' && !envIds.has(k)) this.schedules.delete(k);
+    for (const id of [...this.firstSeen.keys()]) if (!envIds.has(id)) this.firstSeen.delete(id);
+    for (const k of [...this.provisionalKeys]) if (!candidateKeys.has(k)) this.provisionalKeys.delete(k);
+
+    if (this.reads.size > 200) {
+      const removable = [];
+      for (const [k, v] of this.reads.entries()) {
+        if (!candidateKeys.has(k)) removable.push([k, (v && v.at) || 0]);
+      }
+      removable.sort((a, b) => a[1] - b[1]);
+      let excess = this.reads.size - 200;
+      for (const [k] of removable) {
+        if (excess <= 0) break;
+        this.reads.delete(k);
+        excess--;
+      }
+    }
+
+    for (const k of [...this.dismissed.keys()]) {
+      if (!candidateKeys.has(k)) this.dismissed.delete(k);
+    }
+    while (this.dismissed.size > 200) {
+      const oldest = this.dismissed.keys().next().value;
+      if (oldest === undefined) break;
+      this.dismissed.delete(oldest);
+    }
+
+    if (this.scheduleOf.size > 500) {
+      let excess = this.scheduleOf.size - 500;
+      for (const k of [...this.scheduleOf.keys()]) {
+        if (excess <= 0) break;
+        if (!candidateKeys.has(k)) {
+          this.scheduleOf.delete(k);
+          excess--;
+        }
+      }
+      while (this.scheduleOf.size > 500) {
+        const oldest = this.scheduleOf.keys().next().value;
+        if (oldest === undefined) break;
+        this.scheduleOf.delete(oldest);
+      }
+    }
   }
 
   async snapshot() {
@@ -194,56 +277,125 @@ class TaskSource {
         ? this.fallback({ code: 'not-started', text: 'T3 Code is installed but has not run yet. Open it once; T3 Pet then connects by itself.' })
         : this.fallback({ code: 'not-installed', text: 'T3 Code is not set up on this computer yet. Install it and open it once; T3 Pet then connects by itself.' });
     }
+    const handleLocalMcpError = (e) => {
+      if (
+        e && TRANSIENT_MCP_CODES.has(e.code) &&
+        this.last && this.last.source === 'mcp' &&
+        (Date.now() - watcher.parseTs(this.last.at)) < 15_000 &&
+        this.transientMcpFails < 1
+      ) {
+        this.transientMcpFails++;
+        this.log(`Transient MCP error (${e.code}); keeping last snapshot briefly: ${e.message}`);
+        return { ...this.last, at: new Date().toISOString() };
+      }
+      this.transientMcpFails = 0;
+      return this.fallback(problemFrom(e));
+    };
+
     let envs;
     try {
       envs = await this.environments();
     } catch (e) {
-      return this.fallback(problemFrom(e));
+      return handleLocalMcpError(e);
     }
     const local = { id: envs.localId, label: os.hostname(), isLocal: true, status: 'reachable' };
     const environments = [local, ...envs.links.map(l => ({ ...l, isLocal: false }))];
+    const envById = new Map(environments.map(e => [e.id, e]));
 
     const lists = [];
+    let localThreads;
     try {
-      lists.push({ env: local, threads: await this.listThreads(local.id, true) });
+      localThreads = await this.listThreads(local.id, true);
+      lists.push({ env: local, threads: localThreads, stale: false });
     } catch (e) {
-      return this.fallback(problemFrom(e));
+      return handleLocalMcpError(e);
     }
+    this.transientMcpFails = 0;
+
     const remoteEvery = Math.max(5e3, s.remotePollMs || 10e3);
     // Record errors on the same objects that the snapshot publishes, so Settings and the notification
     // logic both see an unreachable machine as unreachable.
     await Promise.all(environments.slice(1).map(async env => {
       const link = env;
       const c = this.remote.get(link.id);
+      const now = Date.now();
+      const cacheAgeTs = c ? (c.at > 0 ? c.at : (c.fetchedAt || 0)) : 0;
+      const cacheFreshEnough = !!(c && Array.isArray(c.threads) && cacheAgeTs > 0 && (now - cacheAgeTs <= REMOTE_STALE_MAX_MS));
+
       if (link.status !== 'reachable') {
         env.error = link.lastError || link.status;
-        if (c) lists.push({ env, threads: c.threads, stale: true });
+        if (cacheFreshEnough) lists.push({ env, threads: c.threads, stale: true });
         return;
       }
-      if (c && Date.now() - c.at < remoteEvery) return lists.push({ env, threads: c.threads });
+      if (c && c.retryAfter && now < c.retryAfter) {
+        env.error = c.lastError || 'unreachable';
+        if (cacheFreshEnough) {
+          env.cached = true;
+          lists.push({ env, threads: c.threads, stale: true });
+        }
+        return;
+      }
+      if (c && c.at > 0 && now - c.at < remoteEvery && Array.isArray(c.threads)) {
+        lists.push({ env, threads: c.threads, stale: false });
+        return;
+      }
+      const startGen = this.remoteGen;
       try {
         const threads = await this.listThreads(link.id, false);
-        this.remote.set(link.id, { at: Date.now(), threads });
-        lists.push({ env, threads });
+        const ts = Date.now();
+        if (this.remoteGen === startGen) {
+          this.remote.set(link.id, { at: ts, fetchedAt: ts, retryAfter: 0, failCount: 0, lastError: null, threads, gen: startGen });
+        }
+        lists.push({ env, threads, stale: false });
       } catch (e) {
+        const failNow = Date.now();
+        const failCount = ((c && c.failCount) || 0) + 1;
+        const retryAfter = failNow + Math.min(60_000, 10_000 * failCount);
+        const keepCache = !!(c && Array.isArray(c.threads) && cacheAgeTs > 0 && (failNow - cacheAgeTs <= REMOTE_STALE_MAX_MS));
         env.error = e.message;
-        // A failed request on a reachable link: keep its threads and count it as still seen, so real
-        // changes after the hiccup still alert. (An expired link above does not count as seen.)
-        if (c) { env.cached = true; lists.push({ env, threads: c.threads, stale: true }); }
+        if (this.remoteGen === startGen) {
+          this.remote.set(link.id, {
+            at: keepCache ? cacheAgeTs : 0,
+            fetchedAt: keepCache ? cacheAgeTs : 0,
+            retryAfter,
+            failCount,
+            lastError: e.message,
+            threads: keepCache ? c.threads : null,
+            gen: startGen,
+          });
+        }
+        // A failed request on a reachable link: keep its threads (if fresh enough) and count it as still seen,
+        // so real changes after the hiccup still alert. (An expired link above does not count as seen.)
+        if (keepCache) {
+          env.cached = true;
+          lists.push({ env, threads: c.threads, stale: true });
+        }
       }
     }));
 
     const since = Date.now() - (s.lookbackHours || 72) * 3600e3;
-    const visits = s.preciseLocalUnread === false ? null : watcher.readLocalVisits();
+    const localThreadIds = (localThreads || []).map(raw => raw && raw.threadId).filter(Boolean);
+    let visits = null;
+    if (s.preciseLocalUnread !== false) {
+      const freshVisits = watcher.readLocalVisits(s.t3DbPath, localThreadIds);
+      if (freshVisits !== null) {
+        this.lastLocalVisits = freshVisits;
+        visits = freshVisits;
+      } else {
+        visits = this.lastLocalVisits;
+      }
+    }
+
     const candidates = [];
-    for (const { env, threads } of lists) {
+    for (const { env, threads, stale } of lists) {
+      if (!stale && !this.firstSeen.has(env.id)) this.firstSeen.set(env.id, Date.now());
       for (const raw of threads) {
-        if (!this.firstSeen.has(env.id)) this.firstSeen.set(env.id, Date.now());
         const t = this.normalize(raw, env);
+        t.stale = !!stale;
         if (t.child || t.snoozed) continue;
         const active = ACTIVE.has(t.status) || t.status === 'waiting';
         if (t.settled && !active) continue;
-        if (!active && Date.parse(t.updatedAt) < since) continue;
+        if (!active && watcher.parseTs(t.updatedAt) < since) continue;
         candidates.push(t);
       }
     }
@@ -253,8 +405,13 @@ class TaskSource {
     const scheds = new Map();
     for (const env of environments) {
       const k = env.isLocal ? 'local' : env.id;
-      if (env.isLocal || env.status === 'reachable') scheds.set(env.id, await this.scheduleList(env.id, env.isLocal));
-      else if (this.schedules.has(k)) scheds.set(env.id, this.schedules.get(k).tasks);
+      if (isEnvHealthy(env)) {
+        const res = await this.scheduleList(env.id, env.isLocal);
+        if (res && res.tasks !== null) scheds.set(env.id, res.tasks);
+      } else {
+        const c = this.schedules.get(k);
+        if (c && c.valid && Array.isArray(c.tasks)) scheds.set(env.id, c.tasks);
+      }
     }
     const muted = mutedSets(s);
     for (const t of candidates) {
@@ -266,38 +423,60 @@ class TaskSource {
         || (!t.byUser ? list.find(x => !x.boundThreadId && x.projectId === t.projectId && x.title === t.title) : null);
       const known = sc ? { scheduleKey: `${t.envId}/${sc.scheduledTaskId}`, scheduleTitle: sc.title || 'Scheduled task' } : (scheds.has(t.envId) ? null : this.scheduleOf.get(t.key));
       if (known) { Object.assign(t, known); this.scheduleOf.set(t.key, known); } else if (scheds.has(t.envId)) this.scheduleOf.delete(t.key);
-      t.projectKey = `${t.envId}/${t.projectId}`;
-      t.mutedBy = t.scheduleKey && muted.schedules.has(t.scheduleKey) ? 'schedule' : muted.projects.has(t.projectKey) ? 'project' : null;
+      t.projectKey = t.projectId ? `${t.envId}/${t.projectId}` : null;
+      t.mutedBy = t.scheduleKey && muted.schedules.has(t.scheduleKey)
+        ? 'schedule'
+        : (t.projectKey && muted.projects.has(t.projectKey) ? 'project' : null);
       t.muted = !!t.mutedBy;
     }
 
     // Read the threads that matter, unmuted and newest first, a few per poll. Never read child or delegated
     // threads: T3 marks a child's final result as delivered when it is read.
     let budget = MAX_READS_PER_POLL;
-    const ordered = [...candidates].sort((a, b) => (a.muted - b.muted) || String(b.updatedAt).localeCompare(String(a.updatedAt)));
+    const ordered = [...candidates].sort((a, b) => (a.muted - b.muted) || (watcher.parseTs(b.updatedAt) - watcher.parseTs(a.updatedAt)));
     for (const t of ordered) {
-      if (t.delegated || budget <= 0) continue;
+      if (budget <= 0) break;
+      if (t.stale || t.child || t.delegated || /^thread:(subagent|delegated-task)/.test(String(t.id || ''))) continue;
+      const env = envById.get(t.envId);
+      if (!isEnvHealthy(env)) continue;
       const c = this.reads.get(t.key);
-      const needs = !c || c.runId !== t.runId || c.status !== t.status || (ACTIVE.has(t.status) && Date.now() - c.at > READ_TTL_MS) || (t.status === 'waiting' && c.updatedAt !== t.updatedAt);
-      if (!needs) continue;
-      budget--;
-      try { await this.readThread(t); } catch (e) { this.log(`Could not read "${t.title}": ${e.message}`); }
+      if (isReadFresh(c, t)) continue;
+      let fetched = false;
+      try {
+        const res = await this.readThread(t);
+        fetched = !!(res && res !== c);
+      } catch (e) {
+        fetched = true;
+        this.log(`Could not read "${t.title}": ${e.message}`);
+      }
+      if (fetched) budget--;
     }
 
     const names = new Map();
     for (const env of environments) {
-      if (env.isLocal || env.status === 'reachable') names.set(env.id, await this.projectNames(env.id, env.isLocal).catch(() => new Map()));
+      const k = env.isLocal ? 'local' : env.id;
+      if (isEnvHealthy(env)) {
+        names.set(env.id, await this.projectNames(env.id, env.isLocal).catch(() => (this.projects.get(k) && this.projects.get(k).names) || new Map()));
+      } else if (this.projects.has(k)) {
+        names.set(env.id, this.projects.get(k).names);
+      }
     }
     const out = [];
     for (const t of candidates) {
-      const r = this.reads.get(t.key) || {};
-      if (r.completedAt && r.runId === t.runId) t.completedAt = r.completedAt;
-      // Not read yet: its state (for example "waiting" or "needs a reply") is still a guess, so the
-      // first read must not count as a change worth a notification.
-      // Only for threads that last changed before the pet first saw their machine: new activity alerts.
-      t.provisional = !t.delegated && !this.reads.has(t.key) && Date.parse(t.updatedAt) < (this.firstSeen.get(t.envId) || 0);
+      const r = this.reads.get(t.key);
+      const readData = r || {};
+      if (readData.completedAt && readData.runId === t.runId) t.completedAt = readData.completedAt;
+      // Not read yet on a freshly-healthy machine: its state (for example "waiting" or "needs a reply")
+      // is still a guess, so the first read must not count as a change worth a notification.
+      const hasRead = !!(r && r.runId === t.runId && r.status === t.status);
+      if (!t.delegated && !hasRead && !this.seenHealthyEnvs.has(t.envId) && isEnvHealthy(envById.get(t.envId))) {
+        this.provisionalKeys.add(t.key);
+      } else if (hasRead) {
+        this.provisionalKeys.delete(t.key);
+      }
+      t.provisional = !t.delegated && !hasRead && this.provisionalKeys.has(t.key);
       const visitedAt = t.isLocal && visits ? (visits.get(t.id) || '') : undefined;
-      let { state, detail } = deriveState(t, { ...r, visitedAt });
+      let { state, detail } = deriveState(t, { ...readData, visitedAt });
       // Hidden in the pet: stays quiet until the thread starts a new run or changes status.
       if (this.dismissed.get(t.key) === `${t.runId}|${t.status}`) state = 'idle';
       out.push({
@@ -309,7 +488,7 @@ class TaskSource {
       });
     }
     const rank = { waiting: 0, 'needs-reply': 1, failed: 2, running: 3, stale: 4, done: 5, stopped: 6, idle: 7 };
-    out.sort((a, b) => (rank[a.state] - rank[b.state]) || String(b.updatedAt).localeCompare(String(a.updatedAt)));
+    out.sort((a, b) => (rank[a.state] - rank[b.state]) || (watcher.parseTs(b.updatedAt) - watcher.parseTs(a.updatedAt)));
     // Lists for Settings > Muted: every schedule, and every project that has recent threads or a schedule.
     const envLabel = id => (environments.find(e => e.id === id) || {}).label || id;
     const schedules = [];
@@ -321,7 +500,13 @@ class TaskSource {
         if (x.projectId) projects.set(`${envId}/${x.projectId}`, { key: `${envId}/${x.projectId}`, name: project || 'Untitled project', envLabel: envLabel(envId) });
       }
     }
-    for (const t of out) if (t.projectId) projects.set(t.projectKey, { key: t.projectKey, name: t.project || 'Untitled project', envLabel: t.envLabel });
+    for (const t of out) if (t.projectId && t.projectKey) projects.set(t.projectKey, { key: t.projectKey, name: t.project || 'Untitled project', envLabel: t.envLabel });
+
+    this.seenHealthyEnvs = new Set(environments.filter(e => isEnvHealthy(e) || e.cached).map(e => e.id));
+    const candidateKeys = new Set(candidates.map(t => t.key));
+    const envIds = new Set(environments.map(e => e.id));
+    this.pruneCaches(candidateKeys, envIds);
+
     this.last = {
       ok: true, source: 'mcp', serverAlive: true, threads: out, counts: countStates(out), at: new Date().toISOString(),
       schedules, projects: [...projects.values()].sort((a, b) => a.name.localeCompare(b.name)),
@@ -332,28 +517,49 @@ class TaskSource {
 
   /** "Check again": ask every linked machine on the next poll instead of waiting for its interval. */
   refreshRemotes() {
-    for (const c of this.remote.values()) c.at = 0;
+    this.remoteGen++;
+    for (const c of this.remote.values()) { c.at = 0; c.retryAfter = 0; }
+    for (const c of this.schedules.values()) { c.at = 0; c.retryAfter = 0; }
+    for (const c of this.projects.values()) c.at = 0;
     this.envsAt = 0; // also ask T3 again for its list of linked machines (new or recovered links)
+    this.transientMcpFails = 0;
   }
 
   /** This computer's T3 database only. `problem` ({ code, text }) says why, or null when the user chose it. */
   fallback(problem) {
-    const snap = watcher.readSnapshot({ dbPath: this.getSettings().t3DbPath, lookbackHours: this.getSettings().lookbackHours });
+    this.seenHealthyEnvs.clear();
+    this.provisionalKeys.clear();
+    const s = this.getSettings();
+    const snap = watcher.readSnapshot({ dbPath: s.t3DbPath, lookbackHours: s.lookbackHours });
     const envId = (() => { try { return require('fs').readFileSync(require('path').join(watcher.T3_DIR, 'environment-id'), 'utf8').trim(); } catch { return 'local'; } })();
-    for (const t of snap.threads || []) Object.assign(t, { key: `${envId}/${t.id}`, envId, envLabel: os.hostname(), isLocal: true });
-    const muted = mutedSets(this.getSettings());
+    const host = os.hostname();
+    const muted = mutedSets(s);
+    const projects = new Map();
     for (const t of snap.threads || []) {
-      t.projectKey = `${envId}/${t.projectId}`;
+      Object.assign(t, { key: `${envId}/${t.id}`, envId, envLabel: host, isLocal: true });
+      t.projectKey = t.projectId ? `${envId}/${t.projectId}` : null;
       Object.assign(t, this.scheduleOf.get(`${envId}/${t.id}`) || {}); // schedule matches seen while T3 ran
-      t.mutedBy = t.scheduleKey && muted.schedules.has(t.scheduleKey) ? 'schedule' : muted.projects.has(t.projectKey) ? 'project' : null;
+      t.mutedBy = t.scheduleKey && muted.schedules.has(t.scheduleKey)
+        ? 'schedule'
+        : (t.projectKey && muted.projects.has(t.projectKey) ? 'project' : null);
       t.muted = !!t.mutedBy;
+      if (this.dismissed.get(t.key) === `${t.runId}|${t.status}`) t.state = 'idle';
+      if (t.projectId && t.projectKey) {
+        projects.set(t.projectKey, { key: t.projectKey, name: t.project || 'Untitled project', envLabel: host });
+      }
     }
-    if (snap.ok) snap.counts = countStates(snap.threads);
+    if (snap.ok) {
+      const rank = { waiting: 0, 'needs-reply': 1, failed: 2, running: 3, stale: 4, done: 5, stopped: 6, idle: 7 };
+      snap.threads.sort((a, b) => (rank[a.state] - rank[b.state]) || (watcher.parseTs(b.updatedAt) - watcher.parseTs(a.updatedAt)));
+      snap.counts = countStates(snap.threads);
+    }
+    snap.projects = [...projects.values()].sort((a, b) => a.name.localeCompare(b.name));
+    snap.schedules = [];
     snap.source = 'database';
     snap.notice = problem ? `${problem.text} Showing this computer's threads only.` : 'Showing this computer only';
     snap.problem = problem || null;
     const quiet = problem && ['not-installed', 'not-started'].includes(problem.code); // no database yet is expected
-    snap.environments = [{ id: envId, label: os.hostname(), isLocal: true, ...(snap.ok || quiet ? { status: 'reachable' } : { status: 'error', error: snap.error }) }];
+    snap.environments = [{ id: envId, label: host, isLocal: true, ...(snap.ok || quiet ? { status: 'reachable' } : { status: 'error', error: snap.error }) }];
     this.last = snap;
     return snap;
   }
@@ -378,7 +584,12 @@ class TaskSource {
       throw e;
     }
     if (action === 'mark_unread') this.dismissed.delete(key);
-    if (this.remote.has(t.envId)) this.remote.get(t.envId).at = 0; // refresh that machine on the next poll
+    this.remoteGen++;
+    if (this.remote.has(t.envId)) {
+      const rc = this.remote.get(t.envId);
+      rc.at = 0; // refresh that machine on the next poll
+      rc.retryAfter = 0;
+    }
     return { ok: true };
   }
 }

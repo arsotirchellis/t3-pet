@@ -13,6 +13,30 @@ const RUNTIME_FILE = path.join(T3_DIR, 'server-runtime.json');
 const RUN_ACTIVE = new Set(['queued', 'preparing', 'starting', 'running', 'waiting', 'pending', 'requested', 'in_progress']);
 const REQUEST_DONE = new Set(['resolved', 'cancelled', 'canceled', 'expired', 'failed', 'declined', 'denied', 'superseded', 'timed_out', 'completed']);
 const ITEM_DONE = new Set(['completed', 'cancelled', 'canceled', 'failed', 'expired', 'resolved']);
+const UNREAD_CAP_MS = 24 * 3600e3;
+const SQLITE_TIMEOUT_MS = 1500;
+
+function parseTs(iso) {
+  const t = iso ? Date.parse(iso) : NaN;
+  return Number.isFinite(t) ? t : 0;
+}
+
+function safeJsonObject(raw) {
+  if (typeof raw !== 'string' || !raw) return {};
+  try {
+    const p = JSON.parse(raw);
+    return p && typeof p === 'object' && !Array.isArray(p) ? p : {};
+  } catch {
+    return {};
+  }
+}
+
+function isSqliteBusy(e) {
+  if (!e) return false;
+  const code = String(e.errstr || e.code || '');
+  const msg = String(e.message || '');
+  return code === 'SQLITE_BUSY' || /SQLITE_BUSY|database is locked|busy/i.test(code + ' ' + msg);
+}
 
 function t3ServerAlive() {
   try {
@@ -71,26 +95,29 @@ function looksLikeQuestion(text) {
 }
 
 function isChildThread(id, payload) {
-  if (/^thread:(subagent|delegated-task)/.test(id)) return true;
+  if (/^thread:(subagent|delegated-task)/.test(String(id || ''))) return true;
   const lin = payload && payload.lineage;
   // A fork is a thread of its own that the user works in, so it is not a child.
   return !!(lin && lin.parentThreadId && lin.relationshipToParent !== 'fork');
 }
 
 /**
- * Returns { ok, error?, serverAlive, threads: [...], counts }
- * Each thread: { id, title, project, state, detail, steps, updatedAt, runId, runStatus, completedAt }
+ * Returns { ok, error?, busy?, serverAlive, threads: [...], counts }
+ * Each thread: { id, title, project, state, detail, steps, updatedAt, runId, status, runStatus, completedAt }
  * state: waiting | needs-reply | failed | running | stale | done | stopped | idle
  */
 function readSnapshot({ dbPath = DEFAULT_DB, lookbackHours = 72 } = {}) {
+  const resolvedDb = dbPath || DEFAULT_DB;
   let db;
   try {
-    db = new DatabaseSync(dbPath, { readOnly: true });
+    db = new DatabaseSync(resolvedDb, { readOnly: true, timeout: SQLITE_TIMEOUT_MS });
   } catch (e) {
+    if (isSqliteBusy(e)) return { ok: false, busy: true, error: 'T3 database is temporarily busy.', threads: [], counts: {} };
     return { ok: false, error: 'Cannot open T3 database: ' + e.message, threads: [], counts: {} };
   }
   try {
-    const since = new Date(Date.now() - lookbackHours * 3600e3).toISOString();
+    const now = Date.now();
+    const sinceTs = now - lookbackHours * 3600e3;
     const serverAlive = t3ServerAlive();
 
     const projects = new Map();
@@ -114,79 +141,97 @@ function readSnapshot({ dbPath = DEFAULT_DB, lookbackHours = 72 } = {}) {
 
     // Unresolved requests (approvals, questions, secrets) from both tables.
     const pending = new Map();
-    const addPending = (threadId, text) => {
+    const addPending = (threadId, text, atTs) => {
       if (!pending.has(threadId)) pending.set(threadId, []);
-      pending.get(threadId).push(text);
+      pending.get(threadId).push({ text, atTs });
     };
-    for (const q of db.prepare('select thread_id, kind, status, payload_json from orchestration_v2_projection_runtime_requests where resolved_at is null').all()) {
+    for (const q of db.prepare('select thread_id, kind, status, created_at, payload_json from orchestration_v2_projection_runtime_requests where resolved_at is null').all()) {
       if (REQUEST_DONE.has(String(q.status))) continue;
-      let p = {}; try { p = JSON.parse(q.payload_json); } catch {}
-      addPending(q.thread_id, clip(p.prompt || p.title || (q.kind === 'command' ? 'Approve a command' : 'Answer a question'), 160));
+      const p = safeJsonObject(q.payload_json);
+      addPending(q.thread_id, clip(p.prompt || p.title || (q.kind === 'command' ? 'Approve a command' : 'Answer a question'), 160), parseTs(q.created_at));
     }
-    for (const it of db.prepare(`select thread_id, type, status, payload_json from orchestration_v2_projection_turn_items
-        where type in ('approval_request','user_input_request','secret_request','link_request')`).all()) {
+    for (const it of db.prepare(`select thread_id, type, status, updated_at, payload_json from orchestration_v2_projection_turn_items
+        where type in ('approval_request','user_input_request','secret_request','link_request')
+          and status not in ('completed','cancelled','canceled','failed','expired','resolved')`).all()) {
       if (ITEM_DONE.has(String(it.status))) continue;
-      let p = {}; try { p = JSON.parse(it.payload_json); } catch {}
+      const p = safeJsonObject(it.payload_json);
       const fallback = it.type === 'approval_request' ? 'Approval needed' : it.type === 'secret_request' ? 'A secret or login is needed' : it.type === 'link_request' ? 'A link or connection needs you' : 'Answer needed';
-      addPending(it.thread_id, clip(p.prompt || p.title || fallback, 160));
+      addPending(it.thread_id, clip(p.prompt || p.title || fallback, 160), parseTs(it.updated_at));
     }
 
     const threadRows = db.prepare(`select thread_id, title, project_id, updated_at, payload_json
       from orchestration_v2_projection_threads
       where deleted_at is null and archived_at is null`).all();
 
-    const lastAssistant = db.prepare(`select json_extract(payload_json,'$.text') t from orchestration_v2_projection_messages
+    const lastAssistant = db.prepare(`select
+        case when json_valid(payload_json) = 1 and typeof(json_extract(payload_json, '$.text')) = 'text' then
+          case when length(json_extract(payload_json, '$.text')) > 16000
+            then substr(json_extract(payload_json, '$.text'), -16000)
+            else json_extract(payload_json, '$.text')
+          end
+        else null end as t
+      from orchestration_v2_projection_messages
       where thread_id = ? and role = 'assistant' and message_id not like '%thinking%'
-      order by created_at desc limit 1`);
+      order by created_at desc limit 5`);
     const todo = db.prepare(`select payload_json from orchestration_v2_projection_turn_items
       where thread_id = ? and type = 'todo_list' order by updated_at desc limit 1`);
 
-    const now = Date.now();
     const threads = [];
     for (const row of threadRows) {
-      let p = {}; try { p = JSON.parse(row.payload_json); } catch {}
+      const p = safeJsonObject(row.payload_json);
       if (isChildThread(row.thread_id, p)) continue;
-      if (p.snoozedUntil && Date.parse(p.snoozedUntil) > now) continue;
+      if (p.snoozedUntil && parseTs(p.snoozedUntil) > now) continue;
       const run = lastRuns.get(row.thread_id);
-      const recent = row.updated_at >= since;
-      const isActive = activeThreadIds.has(row.thread_id) || pending.has(row.thread_id);
+      const rawPending = pending.get(row.thread_id);
+      const runDoneTs = run ? parseTs(run.completed_at) : 0;
+      const activePending = rawPending && rawPending.length
+        ? ((!run || RUN_ACTIVE.has(run.status)) ? rawPending : rawPending.filter(x => x.atTs > runDoneTs))
+        : [];
+      const hasPending = activePending.length > 0;
+      const recent = parseTs(row.updated_at) >= sinceTs;
+      const isActive = activeThreadIds.has(row.thread_id) || hasPending;
       if (!recent && !isActive) continue;
-      if (p.settledAt && !isActive && (!run || (run.requested_at || '') <= p.settledAt)) continue;
+      const settledTs = parseTs(p.settledAt);
+      if (settledTs > 0 && !isActive && (!run || parseTs(run.requested_at) <= settledTs)) continue;
 
       // Ignore a visit time in the future (clock skew) so a finished run is not hidden as already seen.
-      const visited = p.lastVisitedAt && Date.parse(p.lastVisitedAt) <= now ? p.lastVisitedAt : '';
-      const unseen = run && run.completed_at && run.completed_at > visited;
+      const rawVisitedTs = parseTs(p.lastVisitedAt);
+      const visitedTs = rawVisitedTs > 0 && rawVisitedTs <= now ? rawVisitedTs : 0;
+      const doneAt = (run && (run.completed_at || row.updated_at)) || '';
+      const doneAtTs = parseTs(doneAt);
+      const unseen = !!(run && doneAtTs > 0 && doneAtTs > visitedTs && (now - doneAtTs) <= UNREAD_CAP_MS);
       let state = 'idle';
       let detail = '';
       let steps = null;
 
-      if (pending.has(row.thread_id)) {
+      if (hasPending) {
         state = 'waiting';
-        detail = pending.get(row.thread_id)[0];
+        detail = activePending[0].text;
       } else if (run && RUN_ACTIVE.has(run.status)) {
         state = serverAlive ? 'running' : 'stale';
       } else if (run && run.status === 'failed' && unseen) {
         state = 'failed';
       } else if (run && run.status === 'completed' && unseen) {
         state = 'done';
-      } else if (run && (run.status === 'interrupted' || run.status === 'cancelled') && unseen) {
+      } else if (run && (run.status === 'interrupted' || run.status === 'cancelled' || run.status === 'canceled' || run.status === 'rolled_back') && unseen) {
         state = 'stopped';
       }
 
       if (state !== 'idle' || recent) {
-        const t = lastAssistant.get(row.thread_id);
-        const text = t && t.t;
-        if (state === 'done' && text && looksLikeQuestion(text)) state = 'needs-reply';
-        if (!detail && text) detail = state === 'running' ? clip(lastParagraph(text), 140) : needLine(text);
+        if (!detail || state === 'done') {
+          const msgs = lastAssistant.all(row.thread_id);
+          const found = msgs.find(m => typeof m.t === 'string' && m.t.trim());
+          const text = found ? found.t : '';
+          if (state === 'done' && text && looksLikeQuestion(text)) state = 'needs-reply';
+          if (!detail && text) detail = state === 'running' ? clip(lastParagraph(text), 140) : needLine(text);
+        }
         if (state === 'running') {
           const td = todo.get(row.thread_id);
           if (td) {
-            try {
-              const tp = JSON.parse(td.payload_json);
-              if (tp.runId === run.run_id && Array.isArray(tp.steps)) {
-                steps = tp.steps.map(s => ({ text: clip(s.text, 90), status: s.status }));
-              }
-            } catch {}
+            const tp = safeJsonObject(td.payload_json);
+            if (tp.runId === run.run_id && Array.isArray(tp.steps)) {
+              steps = tp.steps.map(s => ({ text: clip(s.text, 90), status: s.status }));
+            }
           }
         }
       }
@@ -201,17 +246,19 @@ function readSnapshot({ dbPath = DEFAULT_DB, lookbackHours = 72 } = {}) {
         steps,
         updatedAt: row.updated_at,
         runId: run ? run.run_id : null,
+        status: run ? run.status : null,
         runStatus: run ? run.status : null,
         completedAt: run ? run.completed_at : null,
       });
     }
 
     const rank = { waiting: 0, 'needs-reply': 1, failed: 2, running: 3, stale: 4, done: 5, stopped: 6, idle: 7 };
-    threads.sort((a, b) => (rank[a.state] - rank[b.state]) || String(b.updatedAt).localeCompare(String(a.updatedAt)));
+    threads.sort((a, b) => (rank[a.state] - rank[b.state]) || (parseTs(b.updatedAt) - parseTs(a.updatedAt)));
     const counts = {};
     for (const t of threads) counts[t.state] = (counts[t.state] || 0) + 1;
     return { ok: true, serverAlive, threads, counts, at: new Date().toISOString() };
   } catch (e) {
+    if (isSqliteBusy(e)) return { ok: false, busy: true, error: 'T3 database is temporarily busy.', threads: [], counts: {} };
     return { ok: false, error: 'T3 database query failed (schema may have changed): ' + e.message, threads: [], counts: {} };
   } finally {
     try { db.close(); } catch {}
@@ -219,14 +266,40 @@ function readSnapshot({ dbPath = DEFAULT_DB, lookbackHours = 72 } = {}) {
 }
 
 /** This machine's per-thread "last visited" times from T3's local database (read-only), or null. */
-function readLocalVisits(dbPath = DEFAULT_DB) {
+function readLocalVisits(dbPath = DEFAULT_DB, threadIds = null) {
+  let ids = null;
+  if (Array.isArray(threadIds)) {
+    ids = [...new Set(threadIds.filter(id => typeof id === 'string' && id))];
+    if (ids.length === 0) return new Map();
+  }
+  const resolvedDb = dbPath || DEFAULT_DB;
   let db;
   try {
-    db = new DatabaseSync(dbPath, { readOnly: true });
+    db = new DatabaseSync(resolvedDb, { readOnly: true, timeout: SQLITE_TIMEOUT_MS });
     const out = new Map();
-    for (const r of db.prepare(`select thread_id, json_extract(payload_json,'$.lastVisitedAt') v
-        from orchestration_v2_projection_threads where deleted_at is null`).all()) {
-      if (r.v && Date.parse(r.v) <= Date.now()) out.set(r.thread_id, r.v);
+    const now = Date.now();
+    const visitExpr = `case when json_valid(payload_json) = 1 and typeof(json_extract(payload_json, '$.lastVisitedAt')) = 'text' then json_extract(payload_json, '$.lastVisitedAt') else null end as v`;
+    if (ids) {
+      const CHUNK = 200;
+      for (let i = 0; i < ids.length; i += CHUNK) {
+        const slice = ids.slice(i, i + CHUNK);
+        const placeholders = slice.map(() => '?').join(',');
+        const rows = db.prepare(`select thread_id, ${visitExpr}
+          from orchestration_v2_projection_threads
+          where deleted_at is null and thread_id in (${placeholders})`).all(...slice);
+        for (const r of rows) {
+          const ts = parseTs(r.v);
+          if (ts > 0 && ts <= now) out.set(r.thread_id, r.v);
+        }
+      }
+    } else {
+      const rows = db.prepare(`select thread_id, ${visitExpr}
+        from orchestration_v2_projection_threads
+        where deleted_at is null and archived_at is null`).all();
+      for (const r of rows) {
+        const ts = parseTs(r.v);
+        if (ts > 0 && ts <= now) out.set(r.thread_id, r.v);
+      }
     }
     return out;
   } catch {
@@ -257,11 +330,12 @@ function diffSnapshots(prev, next) {
     // The first read of an old thread sets its state; no alert, unless T3's list shows a real change.
     if (t.provisional || (b && b.provisional && b.status === t.status && b.runId === t.runId)) continue;
     const was = b ? b.state : 'idle';
-    if (t.state === was && (!b || b.runId === t.runId)) continue;
-    if (t.state === 'waiting' && was !== 'waiting') events.push({ kind: 'waiting', thread: t });
-    else if (t.state === 'needs-reply' && was !== 'needs-reply') events.push({ kind: 'needs-reply', thread: t });
-    else if (t.state === 'failed' && was !== 'failed') events.push({ kind: 'failed', thread: t });
-    else if (t.state === 'done' && (was === 'running' || was === 'waiting' || was === 'stale' || (b && b.runId !== t.runId))) events.push({ kind: 'done', thread: t });
+    const newRun = !!(b && b.runId !== t.runId);
+    if (t.state === was && !newRun) continue;
+    if (t.state === 'waiting' && (was !== 'waiting' || newRun)) events.push({ kind: 'waiting', thread: t });
+    else if (t.state === 'needs-reply' && (was !== 'needs-reply' || newRun)) events.push({ kind: 'needs-reply', thread: t });
+    else if (t.state === 'failed' && (was !== 'failed' || newRun)) events.push({ kind: 'failed', thread: t });
+    else if (t.state === 'done' && (was === 'running' || was === 'waiting' || was === 'stale' || newRun)) events.push({ kind: 'done', thread: t });
   }
   return events;
 }
@@ -281,4 +355,4 @@ function petMood(snapshot) {
   return { anim: 'idle', label: 'All quiet' };
 }
 
-module.exports = { isChildThread, readSnapshot, readLocalVisits, diffSnapshots, petMood, needLine, looksLikeQuestion, clip, lastParagraph, DEFAULT_DB, T3_DIR };
+module.exports = { isChildThread, readSnapshot, readLocalVisits, diffSnapshots, petMood, needLine, looksLikeQuestion, clip, lastParagraph, parseTs, safeJsonObject, DEFAULT_DB, T3_DIR };
