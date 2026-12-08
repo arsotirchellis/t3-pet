@@ -29,7 +29,7 @@ const PET_PAGE_URL = pathToFileURL(path.join(__dirname, 'renderer', 'pet.html'))
 const PANEL_PAGE_URL = pathToFileURL(path.join(__dirname, 'renderer', 'panel.html')).href;
 
 const DEFAULTS = {
-  petId: 'dut',          // the bundled default pet
+  petId: 'scout',        // the bundled default pet
   scale: 0.6,
   motion: 'calm',          // calm: play each mood slowly, then rest in that pose; lively: loop nonstop
   normalizeSize: true,     // scale every animation row to the idle row's size

@@ -5,7 +5,7 @@ const os = require('os');
 
 const CODEX_HOME = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
 const CODEX_PETS = path.join(CODEX_HOME, 'pets');
-// Pets shipped with the app (Dut is the default). A Codex pet with the same id takes priority.
+// Pets shipped with the app (Scout is the default). A Codex pet with the same id takes priority.
 const BUNDLED_PETS = path.join(__dirname, '..', 'assets', 'pets');
 
 // Codex pet atlas contract (from the hatch-pet skill: references/animation-rows.md).

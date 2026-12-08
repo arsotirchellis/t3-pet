@@ -53,7 +53,7 @@ Build the installers yourself with `npm run dist:win` (on Windows) or `npm run d
 they land in `dist/`.
 
 Works on **Windows** and **macOS**. On first start T3 Pet asks T3 for a read-only sign-in (no prompt;
-see below) and greets you with **Dut**, the default pet.
+see below) and greets you with **Scout**, the default pet.
 
 - **Windows:** the first start adds a *T3 Pet* Start Menu shortcut; Windows needs it to show
   notifications under the app's name.
@@ -144,7 +144,7 @@ panel can only send the fixed actions listed above. *Turn off* revokes it.
 
 ## Pets
 
-T3 Pet ships with **Dut**, a chubby white-and-brown tabby, as the default pet (`assets/pets/dut`).
+T3 Pet ships with **Scout**, a compact white-ceramic and brushed-titanium Star Wars-inspired bipedal explorer droid, as the default pet (`assets/pets/scout`).
 
 A pet is a folder with `pet.json` and an 8×9 sprite sheet (`1536×1872`, cells of `192×208`), the
 Codex pet format. T3 Pet reads `~/.codex/pets/` (or `$CODEX_HOME/pets/`) plus its bundled pets; a
@@ -209,7 +209,7 @@ tools/                 checks, probes, icon generator
 
 ## Credits
 
-- Logo and the default pet Dut were made with GPT image models (logo: GPT Image 2.6 via Venice).
+- The Scout Buddy app icon, menu bar silhouette, and default pet **Scout** were designed for this fork (`arsotirchellis/t3-pet`).
 
 - [T3 Code](https://github.com/pingdotgg/t3code) by T3 Tools.
 - The Codex pet format and the `hatch-pet` skill come from OpenAI Codex.
