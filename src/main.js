@@ -1,6 +1,7 @@
 // T3 Pet: a desktop companion for T3 Code. Shows a Codex-compatible pet that reacts to T3 threads
 // on this computer and on every linked environment.
 const { app, BrowserWindow, ipcMain, Tray, Menu, Notification, screen, safeStorage, nativeImage, shell, dialog, powerMonitor, session } = require('electron');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { pathToFileURL } = require('url');
@@ -10,6 +11,7 @@ const { PetBuilder, validateModelId } = require('./builder');
 const { T3Client } = require('./t3client');
 const { TaskSource } = require('./tasks');
 const { IS_WIN, IS_MAC, defaultPython, defaultT3App, openT3App, setMacDevLoginItem } = require('./platform');
+const { normalizeSettings, sanitizeSettingPatch, parseThreadKey, isSafeId } = require('./settings-util');
 
 const APP_ID = 'dev.t3pet.desktop';
 app.setName('T3 Pet');
@@ -61,8 +63,13 @@ const DEFAULTS = {
 let settings = loadSettings();
 let petWin = null;
 let panelWin = null;
+let panelReady = false;
+let pendingPanelTab = null;
 let panelPinned = false;
-let dialogOpen = false;
+let dialogCount = 0;
+let petRecreateTimer = null;
+let petUnresponsiveTimer = null;
+let petCrashTimes = [];
 let tray = null;
 let snapshot = null;
 let pollTimer = null;
@@ -72,27 +79,55 @@ let mutedUntil = 0;
 
 function loadSettings() {
   let text;
-  try { text = fs.readFileSync(SETTINGS_FILE, 'utf8'); } catch { return { ...DEFAULTS }; } // first run
+  try { text = fs.readFileSync(SETTINGS_FILE, 'utf8'); } catch { return normalizeSettings({}, DEFAULTS, { validateModelId }); } // first run
   try {
-    const s = JSON.parse(text.replace(/^﻿/, '')); // tolerate a byte-order mark from Windows editors
-    return { ...DEFAULTS, ...s, notify: { ...DEFAULTS.notify, ...(s.notify || {}) } };
+    const s = JSON.parse(text.replace(/^\uFEFF/, '')); // tolerate a byte-order mark from Windows editors
+    return normalizeSettings(s, DEFAULTS, { validateModelId });
   } catch (e) {
     // Never silently replace an unreadable file (it holds sign-ins and keys): keep a copy first.
     try { fs.copyFileSync(SETTINGS_FILE, `${SETTINGS_FILE}.unreadable-${Date.now()}`); } catch {}
     console.error('settings.json could not be read; a copy was kept and defaults are used:', e.message);
-    return { ...DEFAULTS };
+    return normalizeSettings({}, DEFAULTS, { validateModelId });
   }
 }
 function saveSettings() {
-  fs.mkdirSync(USER_DIR, { recursive: true });
-  fs.writeFileSync(SETTINGS_FILE, JSON.stringify(settings, null, 2));
+  fs.mkdirSync(USER_DIR, { recursive: true, mode: 0o700 });
+  if (!IS_WIN) {
+    try { fs.chmodSync(USER_DIR, 0o700); } catch {}
+  }
+  const tmp = path.join(USER_DIR, `.settings.json.${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString('hex')}.tmp`);
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(settings, null, 2), { mode: 0o600 });
+    if (!IS_WIN) {
+      try { fs.chmodSync(tmp, 0o600); } catch {}
+    }
+    fs.renameSync(tmp, SETTINGS_FILE);
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch {}
+    throw e;
+  }
 }
 
 // ---------------- secrets (OS-encrypted: DPAPI on Windows, Keychain on macOS) ----------------
 const memorySecrets = {};
+function hasStrongEncryption() {
+  try {
+    if (!safeStorage.isEncryptionAvailable()) return false;
+    if (process.platform === 'linux' && typeof safeStorage.getSelectedStorageBackend === 'function') {
+      if (safeStorage.getSelectedStorageBackend() === 'basic_text') return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
 function encrypt(text) {
-  if (!safeStorage.isEncryptionAvailable()) return null;
-  return safeStorage.encryptString(text).toString('base64');
+  if (!hasStrongEncryption()) return null;
+  try {
+    return safeStorage.encryptString(text).toString('base64');
+  } catch {
+    return null;
+  }
 }
 function decrypt(b64) {
   try { return safeStorage.decryptString(Buffer.from(b64, 'base64')); } catch { return null; }
@@ -110,8 +145,16 @@ function saveSecret(name, value) {
     delete memorySecrets[name];
   } else {
     const enc = encrypt(JSON.stringify(value));
-    if (enc) settings.secrets[name] = enc;
-    else memorySecrets[name] = value; // no OS encryption: keep it for this run only
+    if (enc) {
+      settings.secrets[name] = enc;
+      delete memorySecrets[name];
+    } else {
+      if (name === 'actions') {
+        throw new Error('This system has no OS encryption available (or Keychain access was denied), so full-access thread actions were not saved.');
+      }
+      memorySecrets[name] = value; // no OS encryption: keep it for this run only
+      delete settings.secrets[name];
+    }
   }
   saveSettings();
 }
@@ -126,8 +169,8 @@ function publicSettings() {
   return {
     ...rest,
     platform: process.platform,
-    keysSet: Object.fromEntries(['fal', 'venice'].map(k => [k, !!(keys && keys[k])])),
-    encryptionAvailable: safeStorage.isEncryptionAvailable(),
+    keysSet: Object.fromEntries(['fal', 'venice'].map(k => [k, !!(keys && keys[k] && getKey(k))])),
+    encryptionAvailable: hasStrongEncryption(),
     actions: actions && !actionsExpired ? { enabled: true, expiresAt: actions.expiresAt } : { enabled: false },
   };
 }
@@ -161,13 +204,22 @@ function petsPayload() {
     pets: listPets().map(p => ({ id: p.id, displayName: p.displayName, description: p.description, url: pathToFileURL(p.spritesheet).href + '?v=' + Math.round(p.mtime), dir: p.dir })),
   };
 }
+let petDataUrlCache = { key: null, dataUrl: null };
 function petConfig() {
   const pet = currentPet();
   let dataUrl = null;
   if (pet) {
-    // A data URL (not file://) so windows can measure each row's size on a canvas.
-    const mime = path.extname(pet.spritesheet).toLowerCase() === '.png' ? 'image/png' : 'image/webp';
-    try { dataUrl = `data:${mime};base64,${fs.readFileSync(pet.spritesheet).toString('base64')}`; } catch {}
+    const cacheKey = `${pet.spritesheet}:${pet.mtime}`;
+    if (petDataUrlCache.key === cacheKey && petDataUrlCache.dataUrl) {
+      dataUrl = petDataUrlCache.dataUrl;
+    } else {
+      // A data URL (not file://) so windows can measure each row's size on a canvas.
+      const mime = path.extname(pet.spritesheet).toLowerCase() === '.png' ? 'image/png' : 'image/webp';
+      try {
+        dataUrl = `data:${mime};base64,${fs.readFileSync(pet.spritesheet).toString('base64')}`;
+        petDataUrlCache = { key: cacheKey, dataUrl };
+      } catch {}
+    }
   }
   return {
     atlas: ATLAS,
@@ -192,12 +244,19 @@ function focusT3() {
   openT3App(settings.t3App, () => shell.openExternal('t3code://').catch(() => {}));
 }
 // T3's own link format: t3code://threads/<environmentId>/<threadId>. Works for linked environments too.
+function openThreadTarget(envId, threadId) {
+  if (!isSafeId(envId) || !isSafeId(threadId)) return focusT3();
+  shell.openExternal(`t3code://threads/${encodeURIComponent(envId)}/${encodeURIComponent(threadId)}`).catch(() => focusT3());
+}
 function openThread(key) {
-  const t = snapshot && snapshot.threads.find(x => x.key === key || x.id === key);
-  const env = (t && t.envId) || localEnvironmentId();
-  const id = (t && t.id) || key;
-  if (!env || !id) return focusT3();
-  shell.openExternal(`t3code://threads/${encodeURIComponent(env)}/${encodeURIComponent(id)}`).catch(() => focusT3());
+  if (typeof key !== 'string' || !key) return focusT3();
+  const t = snapshot && Array.isArray(snapshot.threads)
+    ? snapshot.threads.find(x => x.key === key || x.id === key)
+    : null;
+  if (t) return openThreadTarget(t.envId || localEnvironmentId(), t.id);
+  const parsed = parseThreadKey(key);
+  if (!parsed) return focusT3();
+  return openThreadTarget(parsed.envId || localEnvironmentId(), parsed.threadId);
 }
 
 // ---------------- pet event log (why did the pet show / hide / move?) ----------------
@@ -271,9 +330,27 @@ function applyPetLayout() {
   send(petWin, 'pet:layout', L.sprite);
 }
 
+function schedulePetRecreate(reason, baseDelayMs = 500) {
+  if (app.isQuitting || settings.petHidden) return;
+  if (petRecreateTimer) return;
+  const now = Date.now();
+  petCrashTimes = petCrashTimes.filter(ts => now - ts < 60_000);
+  if (petCrashTimes.length >= 5) {
+    petLog('rebuild paused', '(too many crashes in 60s)');
+    return;
+  }
+  const delay = Math.min(10_000, baseDelayMs * Math.pow(2, petCrashTimes.length));
+  petRecreateTimer = setTimeout(() => {
+    petRecreateTimer = null;
+    if (app.isQuitting || settings.petHidden) return;
+    petCrashTimes.push(Date.now());
+    recreatePetWindow(reason);
+  }, delay);
+}
+
 function createPetWindow() {
   const L = petLayout();
-  petWin = new BrowserWindow({
+  const win = new BrowserWindow({
     ...L.win,
     transparent: true, frame: false, resizable: false, movable: true, skipTaskbar: true,
     alwaysOnTop: true, hasShadow: false, focusable: true, show: false, backgroundColor: '#00000000',
@@ -286,24 +363,40 @@ function createPetWindow() {
       webSecurity: true,
     },
   });
-  petWin.setAlwaysOnTop(true, 'floating');
-  if (IS_MAC) petWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
-  petWin.setIgnoreMouseEvents(true, { forward: true });
+  petWin = win;
+  win.setAlwaysOnTop(true, 'floating');
+  if (IS_MAC) win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  win.setIgnoreMouseEvents(true, { forward: true });
   if (process.env.T3PET_DEBUG) {
-    petWin.webContents.on('console-message', (e) => console.log('[pet]', e.level, e.message, e.sourceId ? `${path.basename(e.sourceId)}:${e.lineNumber}` : ''));
-    petWin.webContents.on('render-process-gone', (_e, d) => console.log('[pet] renderer gone', JSON.stringify(d)));
+    win.webContents.on('console-message', (e) => console.log('[pet]', e.level, e.message, e.sourceId ? `${path.basename(e.sourceId)}:${e.lineNumber}` : ''));
+    win.webContents.on('render-process-gone', (_e, d) => console.log('[pet] renderer gone', JSON.stringify(d)));
   }
-  petWin.webContents.on('render-process-gone', (_e, d) => setTimeout(() => recreatePetWindow('renderer gone: ' + (d && d.reason)), 500));
-  petWin.on('unresponsive', () => setTimeout(() => recreatePetWindow('unresponsive'), 500));
-  petWin.loadFile(path.join(__dirname, 'renderer', 'pet.html'));
-  petWin.webContents.on('did-finish-load', () => send(petWin, 'pet:layout', petLayout().sprite));
-  petWin.once('ready-to-show', () => {
-    petWin.showInactive();
+  win.webContents.on('render-process-gone', (_e, d) => {
+    if (petWin === win) schedulePetRecreate('renderer gone: ' + (d && d.reason), 500);
+  });
+  win.on('unresponsive', () => {
+    if (petWin !== win || petUnresponsiveTimer) return;
+    petUnresponsiveTimer = setTimeout(() => {
+      petUnresponsiveTimer = null;
+      if (petWin === win && !win.isDestroyed()) schedulePetRecreate('unresponsive', 500);
+    }, 3000);
+  });
+  win.on('responsive', () => {
+    if (petUnresponsiveTimer) { clearTimeout(petUnresponsiveTimer); petUnresponsiveTimer = null; }
+  });
+  win.loadFile(path.join(__dirname, 'renderer', 'pet.html'));
+  win.webContents.on('did-finish-load', () => send(win, 'pet:layout', petLayout().sprite));
+  win.once('ready-to-show', () => {
+    if (petWin !== win || win.isDestroyed()) return;
+    win.showInactive();
     ensurePetOnTop('shown');
     petLog('pet shown', '(window created)');
     if (tray) tray.setContextMenu(trayMenu()); // the menu was built while the pet was still hidden
   });
-  petWin.on('closed', () => { petWin = null; });
+  win.on('closed', () => {
+    if (petUnresponsiveTimer) { clearTimeout(petUnresponsiveTimer); petUnresponsiveTimer = null; }
+    if (petWin === win) petWin = null;
+  });
 }
 
 const PANEL_W = 420;
@@ -325,14 +418,20 @@ function panelBounds() {
 
 function openPanel(tab = 'tasks') {
   if (panelWin && !panelWin.isDestroyed()) {
+    if (!panelReady) {
+      pendingPanelTab = tab;
+      return;
+    }
     if (!panelWin.isVisible()) panelWin.setBounds({ ...panelBounds(), width: PANEL_W, height: PANEL_H });
     panelWin.show();
     panelWin.focus();
     send(panelWin, 'panel:tab', tab);
     return;
   }
+  panelReady = false;
+  pendingPanelTab = tab;
   const pos = panelBounds();
-  panelWin = new BrowserWindow({
+  const win = new BrowserWindow({
     width: PANEL_W, height: PANEL_H, x: pos.x, y: pos.y,
     frame: false, transparent: true, resizable: false, skipTaskbar: true, show: false,
     alwaysOnTop: true, fullscreenable: false, minimizable: false, maximizable: false,
@@ -347,17 +446,41 @@ function openPanel(tab = 'tasks') {
       webSecurity: true,
     },
   });
-  panelWin.setAlwaysOnTop(true, 'floating');
+  panelWin = win;
+  win.setAlwaysOnTop(true, 'floating');
   if (process.env.T3PET_DEBUG) {
-    panelWin.webContents.on('console-message', (e) => console.log('[panel]', e.level, e.message, e.sourceId ? `${path.basename(e.sourceId)}:${e.lineNumber}` : ''));
-    panelWin.on('blur', () => console.log('[panel] blur'));
+    win.webContents.on('console-message', (e) => console.log('[panel]', e.level, e.message, e.sourceId ? `${path.basename(e.sourceId)}:${e.lineNumber}` : ''));
+    win.on('blur', () => console.log('[panel] blur'));
   }
-  panelWin.loadFile(path.join(__dirname, 'renderer', 'panel.html'), { query: { tab, platform: process.platform } });
-  panelWin.once('ready-to-show', () => { panelWin.show(); panelWin.focus(); });
-  panelWin.on('blur', () => {
-    if (!panelPinned && !dialogOpen && panelWin && !panelWin.isDestroyed()) panelWin.hide();
+  win.webContents.on('render-process-gone', () => {
+    if (panelWin === win) {
+      if (!win.isDestroyed()) {
+        win.removeAllListeners('closed');
+        win.destroy();
+      }
+      panelWin = null;
+      panelReady = false;
+    }
   });
-  panelWin.on('closed', () => { panelWin = null; });
+  win.loadFile(path.join(__dirname, 'renderer', 'panel.html'), { query: { tab, platform: process.platform } });
+  win.once('ready-to-show', () => {
+    if (panelWin !== win || win.isDestroyed()) return;
+    panelReady = true;
+    win.show();
+    win.focus();
+    if (pendingPanelTab && pendingPanelTab !== tab) {
+      send(win, 'panel:tab', pendingPanelTab);
+    }
+  });
+  win.on('blur', () => {
+    if (!panelPinned && dialogCount === 0 && win && !win.isDestroyed()) win.hide();
+  });
+  win.on('closed', () => {
+    if (panelWin === win) {
+      panelWin = null;
+      panelReady = false;
+    }
+  });
 }
 
 function togglePanel(tab) {
@@ -366,9 +489,28 @@ function togglePanel(tab) {
 }
 
 // ---------------- notifications ----------------
+const activeNotifications = new Set();
 function toast(title, body, onClick) {
   if (!Notification.isSupported()) return;
-  const n = new Notification({ title, body: String(body || '').slice(0, 240), icon: ICON, silent: !settings.sound });
+  const n = new Notification({
+    title: String(title || '').slice(0, 120),
+    body: String(body || '').slice(0, 240),
+    icon: ICON,
+    silent: !settings.sound,
+  });
+  if (activeNotifications.size >= 50) {
+    const oldest = activeNotifications.values().next().value;
+    if (oldest) activeNotifications.delete(oldest);
+  }
+  activeNotifications.add(n);
+  const cleanup = () => {
+    clearTimeout(gcTimer);
+    activeNotifications.delete(n);
+  };
+  const gcTimer = setTimeout(cleanup, 15 * 60_000);
+  if (typeof gcTimer.unref === 'function') gcTimer.unref();
+  n.once('close', cleanup);
+  n.once('failed', cleanup);
   n.on('click', () => (onClick ? onClick() : focusT3()));
   n.show();
 }
@@ -403,7 +545,9 @@ async function poll() {
       for (const e of events) {
         if (!settings.notify[e.kind]) continue;
         const [title, body] = EVENT_TEXT[e.kind](e.thread);
-        toast(e.thread.isLocal ? title : `${title} (${e.thread.envLabel})`, body, () => openThread(e.thread.key));
+        const envId = e.thread.envId || localEnvironmentId();
+        const threadId = e.thread.id;
+        toast(e.thread.isLocal ? title : `${title} (${e.thread.envLabel})`, body, () => openThreadTarget(envId, threadId));
       }
     }
   } catch (e) {
@@ -485,20 +629,25 @@ function togglePet() {
 function resetPet() {
   settings.position = null;
   settings.petPos = null;
+  settings.petHidden = false;
   saveSettings();
+  petCrashTimes = [];
   petLog('bring pet back');
   recreatePetWindow();
-  setPetVisible(true, 'bring pet back');
+  if (tray) tray.setContextMenu(trayMenu());
+  send(panelWin, 'pet:visibility', { visible: true });
 }
 /** Rebuild the pet window, e.g. after its renderer or the GPU process died (it would stay open but blank). */
 function recreatePetWindow(reason = '') {
+  if (petRecreateTimer) { clearTimeout(petRecreateTimer); petRecreateTimer = null; }
+  if (petUnresponsiveTimer) { clearTimeout(petUnresponsiveTimer); petUnresponsiveTimer = null; }
   if (reason) petLog('rebuild pet window', `(${reason})`);
   if (petWin && !petWin.isDestroyed()) {
     petWin.removeAllListeners('closed');
     petWin.destroy();
   }
   petWin = null;
-  if (!settings.petHidden) createPetWindow();
+  if (!app.isQuitting && !settings.petHidden) createPetWindow();
 }
 function setPet(id) {
   settings.petId = id;
@@ -558,9 +707,9 @@ handleIpc('tasks:refresh', 'panel', async () => {
   await pollNow();
   return { snapshot, mood: watcher.petMood(snapshot) };
 });
-onIpc('pet:mouse', 'pet', (_e, capture) => { if (petWin) petWin.setIgnoreMouseEvents(!capture, { forward: true }); });
+onIpc('pet:mouse', 'pet', (_e, capture) => { if (petWin && !petWin.isDestroyed()) petWin.setIgnoreMouseEvents(!capture, { forward: true }); });
 onIpc('pet:drag', 'pet', (_e, d) => {
-  if (!petWin || !d || !Number.isFinite(d.dx) || !Number.isFinite(d.dy)) return;
+  if (!petWin || petWin.isDestroyed() || !d || !Number.isFinite(d.dx) || !Number.isFinite(d.dy)) return;
   const p = currentPetPos();
   settings.petPos = { x: Math.round(p.x + d.dx), y: Math.round(p.y + d.dy) };
   applyPetLayout();
@@ -572,15 +721,15 @@ onIpc('pet:dragEnd', 'pet', () => {
 });
 handleIpc('pet:layout', 'pet', () => petLayout().sprite);
 onIpc('pet:click', 'pet', () => togglePanel('tasks'));
-onIpc('pet:menu', 'pet', () => trayMenu().popup({ window: petWin }));
+onIpc('pet:menu', 'pet', () => { if (petWin && !petWin.isDestroyed()) trayMenu().popup({ window: petWin }); });
 onIpc('t3:focus', 'panel', () => focusT3());
 onIpc('t3:get', 'panel', () => shell.openExternal('https://github.com/pingdotgg/t3code').catch(() => {}));
 onIpc('t3:openThread', 'either', (_e, key) => { if (typeof key === 'string') openThread(key); });
 onIpc('panel:pin', 'panel', (_e, pinned) => { panelPinned = !!pinned; });
-onIpc('panel:close', 'panel', () => { if (panelWin) panelWin.hide(); });
+onIpc('panel:close', 'panel', () => { if (panelWin && !panelWin.isDestroyed()) panelWin.hide(); });
 handleIpc('pet:visibility', 'panel', () => ({ visible: petVisible() }));
 handleIpc('pet:setVisible', 'panel', (_e, show, source) => { setPetVisible(!!show, typeof source === 'string' ? source.slice(0, 40) : 'panel'); return { visible: petVisible() }; });
-handleIpc('pet:reset', 'panel', () => { resetPet(); return { visible: petVisible() }; });
+handleIpc('pet:reset', 'panel', () => { resetPet(); return { visible: !settings.petHidden }; });
 handleIpc('thread:action', 'either', async (_e, req) => {
   const { key, action } = req || {};
   try {
@@ -592,10 +741,10 @@ handleIpc('thread:action', 'either', async (_e, req) => {
   }
 });
 handleIpc('actions:enable', 'panel', async () => {
-  dialogOpen = true;
+  dialogCount++;
   let response;
   try {
-    const r = await dialog.showMessageBox(panelWin, {
+    const r = await dialog.showMessageBox(panelWin && !panelWin.isDestroyed() ? panelWin : undefined, {
       type: 'warning',
       buttons: ['Cancel', 'Enable Full Access'],
       defaultId: 0,
@@ -606,7 +755,7 @@ handleIpc('actions:enable', 'panel', async () => {
     });
     response = r.response;
   } finally {
-    dialogOpen = false;
+    dialogCount = Math.max(0, dialogCount - 1);
   }
   if (response !== 1) return { ok: false, cancelled: true, error: 'Cancelled.' };
   try { await t3.enableActions(); return { ok: true, settings: publicSettings() }; } catch (e) { return { ok: false, error: e.message }; }
@@ -622,30 +771,22 @@ handleIpc('actions:disable', 'panel', async () => {
 
 handleIpc('settings:get', 'panel', () => publicSettings());
 handleIpc('settings:set', 'panel', (_e, patch) => {
-  if (!patch || typeof patch !== 'object') return publicSettings();
-  const allowed = ['motion', 'normalizeSize', 'scale', 'pollMs', 'remotePollMs', 'lookbackHours', 'dataSource', 'notify', 'sound', 'autoFallback', 'falModel', 'veniceEditModel', 'veniceModel', 'codexModel', 'openAtLogin', 'muted'];
-  for (const k of allowed) if (k in patch) settings[k] = patch[k];
-  for (const k of ['falModel', 'veniceEditModel', 'veniceModel']) {
-    if (k in patch) settings[k] = validateModelId(patch[k], DEFAULTS[k]);
-  }
-  if ('muted' in patch) { // keep only lists of short strings
-    const list = v => (Array.isArray(v) ? v : []).filter(x => typeof x === 'string' && x.length < 400).slice(0, 500);
-    const m = patch.muted || {};
-    settings.muted = { projects: list(m.projects), schedules: list(m.schedules) };
-  }
+  const clean = sanitizeSettingPatch(patch, settings, DEFAULTS, { validateModelId });
+  if (!Object.keys(clean).length) return publicSettings();
+  Object.assign(settings, clean);
   saveSettings();
-  if ('openAtLogin' in patch) setLoginItem(!!patch.openAtLogin);
-  if (['pollMs', 'lookbackHours', 'dataSource', 'muted'].some(k => k in patch)) startPolling();
-  if (['scale', 'motion', 'normalizeSize'].some(k => k in patch)) send(petWin, 'pet:config', petConfig());
-  if ('scale' in patch) applyPetLayout();
+  if ('openAtLogin' in clean) setLoginItem(!!clean.openAtLogin);
+  if (['pollMs', 'lookbackHours', 'dataSource', 'muted'].some(k => k in clean)) startPolling();
+  if (['scale', 'motion', 'normalizeSize'].some(k => k in clean)) send(petWin, 'pet:config', petConfig());
+  if ('scale' in clean) applyPetLayout();
   return publicSettings();
 });
 handleIpc('settings:pickPython', 'panel', async () => {
-  dialogOpen = true;
+  dialogCount++;
   try {
     const opts = { title: 'Select Python executable', properties: ['openFile'] };
     if (IS_WIN) opts.filters = [{ name: 'Executables', extensions: ['exe'] }];
-    const r = await dialog.showOpenDialog(panelWin, opts);
+    const r = await dialog.showOpenDialog(panelWin && !panelWin.isDestroyed() ? panelWin : undefined, opts);
     if (r.canceled || !r.filePaths || !r.filePaths[0]) return publicSettings();
     const p = r.filePaths[0];
     let stat;
@@ -655,7 +796,7 @@ handleIpc('settings:pickPython', 'panel', async () => {
     saveSettings();
     return publicSettings();
   } finally {
-    dialogOpen = false;
+    dialogCount = Math.max(0, dialogCount - 1);
   }
 });
 handleIpc('settings:resetPython', 'panel', () => {
@@ -664,12 +805,12 @@ handleIpc('settings:resetPython', 'panel', () => {
   return publicSettings();
 });
 handleIpc('settings:pickT3App', 'panel', async () => {
-  dialogOpen = true;
+  dialogCount++;
   try {
     const opts = { title: 'Select T3 Code app', properties: ['openFile'] };
     if (IS_MAC) opts.filters = [{ name: 'Applications', extensions: ['app'] }];
     else if (IS_WIN) opts.filters = [{ name: 'Executables', extensions: ['exe'] }];
-    const r = await dialog.showOpenDialog(panelWin, opts);
+    const r = await dialog.showOpenDialog(panelWin && !panelWin.isDestroyed() ? panelWin : undefined, opts);
     if (r.canceled || !r.filePaths || !r.filePaths[0]) return publicSettings();
     const p = r.filePaths[0];
     let stat;
@@ -682,7 +823,7 @@ handleIpc('settings:pickT3App', 'panel', async () => {
     saveSettings();
     return publicSettings();
   } finally {
-    dialogOpen = false;
+    dialogCount = Math.max(0, dialogCount - 1);
   }
 });
 handleIpc('settings:resetT3App', 'panel', () => {
@@ -702,12 +843,15 @@ handleIpc('mute:set', 'panel', (_e, req) => {
   startPolling();
   return publicSettings();
 });
-handleIpc('keys:set', 'panel', (_e, { name, value }) => {
+handleIpc('keys:set', 'panel', (_e, req) => {
+  if (!req || typeof req !== 'object') throw new Error('Invalid key request');
+  const { name, value } = req;
   if (!['fal', 'venice'].includes(name)) throw new Error('Unknown key');
   settings.keys = settings.keys || {};
-  if (!value) delete settings.keys[name];
+  const trimmed = typeof value === 'string' ? value.trim() : '';
+  if (!trimmed) delete settings.keys[name];
   else {
-    const enc = encrypt(String(value).trim());
+    const enc = encrypt(trimmed);
     if (!enc) throw new Error('This system has no OS encryption available, so the key was not saved.');
     settings.keys[name] = enc;
   }
@@ -767,16 +911,16 @@ handleIpc('builder:start', 'panel', async (_e, req) => {
 });
 handleIpc('builder:cancel', 'panel', () => { builder.cancel(); return builder.status(); });
 handleIpc('builder:pickReference', 'panel', async () => {
-  dialogOpen = true;
+  dialogCount++;
   try {
-    const r = await dialog.showOpenDialog(panelWin, { title: 'Pick a reference image', properties: ['openFile'], filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp'] }] });
+    const r = await dialog.showOpenDialog(panelWin && !panelWin.isDestroyed() ? panelWin : undefined, { title: 'Pick a reference image', properties: ['openFile'], filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp'] }] });
     if (r.canceled || !r.filePaths || !r.filePaths[0]) return null;
     const realPath = validateReferenceImage(r.filePaths[0]);
     if (!realPath) return null;
     allowedReferencePaths.add(realPath);
     return realPath;
   } finally {
-    dialogOpen = false;
+    dialogCount = Math.max(0, dialogCount - 1);
   }
 });
 handleIpc('file:url', 'panel', (_e, p) => {
@@ -839,19 +983,47 @@ app.on('web-contents-created', (_e, contents) => {
 
 // Opening T3 Pet again (Start Menu, Spotlight) while it runs: bring the pet back and open the panel.
 app.on('second-instance', () => {
-  if (!petVisible()) setPetVisible(true, 'app opened again');
-  openPanel('tasks');
+  app.whenReady().then(() => {
+    if (app.isQuitting) return;
+    if (!petVisible()) setPetVisible(true, 'app opened again');
+    openPanel('tasks');
+  });
 });
 // A GPU process crash can leave transparent windows blank: rebuild the pet window when it happens.
-app.on('child-process-gone', (_e, d) => { if (d && d.type === 'GPU') setTimeout(() => recreatePetWindow('GPU process gone: ' + d.reason), 800); });
+app.on('child-process-gone', (_e, d) => {
+  if (d && d.type === 'GPU') {
+    schedulePetRecreate('GPU process gone: ' + d.reason, 800);
+    if (panelWin) {
+      if (panelWin.isDestroyed()) {
+        panelWin = null;
+        panelReady = false;
+      } else if (!panelWin.isVisible() || !panelReady || panelWin.webContents.isCrashed()) {
+        panelWin.removeAllListeners('closed');
+        panelWin.destroy();
+        panelWin = null;
+        panelReady = false;
+      }
+    }
+  }
+});
 let quittingCleanupDone = false;
 app.on('before-quit', e => {
+  app.isQuitting = true;
+  if (petRecreateTimer) { clearTimeout(petRecreateTimer); petRecreateTimer = null; }
+  if (petUnresponsiveTimer) { clearTimeout(petUnresponsiveTimer); petUnresponsiveTimer = null; }
   builder.cancel();
-  if (!quittingCleanupDone && t3.activeSetupSessionId) {
+  const memReadSid = memorySecrets.read && memorySecrets.read.sessionId;
+  if (!quittingCleanupDone && (t3.activeSetupSessionId || memReadSid)) {
     quittingCleanupDone = true;
     e.preventDefault();
+    const cleanups = [];
+    if (t3.activeSetupSessionId) cleanups.push(t3.cleanup().catch(() => {}));
+    if (memReadSid) {
+      delete memorySecrets.read;
+      cleanups.push(t3.revokeSession(memReadSid).catch(() => {}));
+    }
     Promise.race([
-      t3.cleanup().catch(() => {}),
+      Promise.allSettled(cleanups),
       new Promise(r => setTimeout(r, 3000)),
     ]).finally(() => { app.quit(); });
   }

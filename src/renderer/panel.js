@@ -47,6 +47,7 @@ let petCfg = null;
 let avatar = null;
 let emptyPet = null;
 function applyPet(cfg) {
+  const hadAtlas = !!atlas;
   petCfg = cfg;
   atlas = cfg.atlas;
   $('#petName').textContent = cfg.pet ? cfg.pet.displayName : 'T3 Pet';
@@ -59,6 +60,7 @@ function applyPet(cfg) {
     emptyPet = new MiniSprite($('#emptyPet'), { url: cfg.pet.dataUrl || cfg.pet.url, atlas, scale: 0.55 });
     emptyPet.play('waving', { speed: 1.3, rest: 2400 });
   }
+  if (!hadAtlas && atlas && lastPetsData) initPetCardSprites(lastPetsData);
 }
 window.pet.config().then(applyPet);
 window.pet.onConfig(applyPet);
@@ -379,8 +381,29 @@ $('#bannerEnable').addEventListener('click', async () => {
 
 // ---------- pets ----------
 let petSprites = [];
+let lastPetsData = null;
+let petsLoadGen = 0;
+function initPetCardSprites(d) {
+  for (const s of petSprites) s.stop();
+  petSprites = [];
+  if (!atlas || !d || !Array.isArray(d.pets)) return;
+  const grid = $('#petGrid');
+  if (!grid) return;
+  const byId = new Map(d.pets.map(p => [p.id, p]));
+  grid.querySelectorAll('.pet-card[data-id]').forEach(card => {
+    const pet = byId.get(card.dataset.id);
+    const spr = card.querySelector('.spr');
+    if (!pet || !spr) return;
+    const s = new MiniSprite(spr, { url: pet.url, atlas, scale: 0.4 });
+    petSprites.push(s);
+    card._sprite = s;
+  });
+}
 async function loadPets(data) {
+  const gen = ++petsLoadGen;
   const d = data || await window.pet.pets();
+  if (gen !== petsLoadGen || !d || !Array.isArray(d.pets)) return;
+  lastPetsData = d;
   for (const s of petSprites) s.stop();
   petSprites = [];
   const grid = $('#petGrid');
@@ -390,15 +413,16 @@ async function loadPets(data) {
       <div class="stage"><div class="spr"></div></div>
       <div class="name">${esc(p.displayName)}</div>
     </div>`).join('') + `<div class="pet-card new" id="newPet">${ico('plus')}<div class="name">New pet</div></div>`;
-  if (atlas) {
-    grid.querySelectorAll('.pet-card[data-id]').forEach((card, i) => {
-      const s = new MiniSprite(card.querySelector('.spr'), { url: d.pets[i].url, atlas, scale: 0.4 });
-      petSprites.push(s);
-      card.addEventListener('mouseenter', () => s.play('waving', { speed: 1.1, rest: 600 }));
-      card.addEventListener('mouseleave', () => { s.stop(); s.frame(0, 'idle'); });
-      card.addEventListener('click', async () => loadPets(await window.pet.setPet(card.dataset.id)));
+  grid.querySelectorAll('.pet-card[data-id]').forEach(card => {
+    card.addEventListener('mouseenter', () => {
+      if (card._sprite) card._sprite.play('waving', { speed: 1.1, rest: 600 });
     });
-  }
+    card.addEventListener('mouseleave', () => {
+      if (card._sprite) { card._sprite.stop(); card._sprite.frame(0, 'idle'); }
+    });
+    card.addEventListener('click', () => { window.pet.setPet(card.dataset.id); });
+  });
+  if (atlas) initPetCardSprites(d);
   $('#newPet').addEventListener('click', () => showTab('build'));
 }
 window.pet.onPets(loadPets);
@@ -428,8 +452,10 @@ $('#buildForm').addEventListener('submit', async e => {
 });
 $('#cancelBtn').addEventListener('click', async () => renderBuilder(await window.pet.cancelBuild()));
 
+let builderRenderGen = 0;
 async function renderBuilder(st) {
   if (!st) return;
+  const gen = ++builderRenderGen;
   const started = st.active || st.result || (st.log && st.log.length);
   $('#buildStatus').hidden = !started;
   $('#buildBtn').disabled = !!st.active;
@@ -446,6 +472,7 @@ async function renderBuilder(st) {
   const r = st.result;
   if (r && r.ok) {
     const url = r.contactSheet ? await window.pet.fileUrl(r.contactSheet) : null;
+    if (gen !== builderRenderGen) return;
     $('#bResult').innerHTML = `<p><strong>${esc(r.petId)}</strong> hatched with ${esc(r.provider)}. <button class="btn ghost small" id="usePet">Use it now</button></p>${url ? `<img alt="Every pose of the new pet" src="${url}">` : ''}`;
     $('#usePet').addEventListener('click', () => window.pet.setPet(r.petId));
   } else if (r && !r.ok) {
@@ -532,9 +559,16 @@ window.pet.onTasks(() => { if (!document.querySelector('[data-view="settings"]')
 async function save(patch) {
   S = await window.pet.setSettings(patch);
   $('#saved').textContent = 'Saved ' + new Date().toLocaleTimeString();
+  return S;
 }
-for (const k of TEXT) $('#' + k).addEventListener('change', e => save({ [k]: e.target.value.trim() }));
-for (const k of NUM) $('#' + k).addEventListener('change', e => save({ [k]: Number(e.target.value) }));
+for (const k of TEXT) $('#' + k).addEventListener('change', async e => {
+  await save({ [k]: e.target.value.trim() });
+  if (S && k in S) e.target.value = S[k] || '';
+});
+for (const k of NUM) $('#' + k).addEventListener('change', async e => {
+  await save({ [k]: Number(e.target.value) });
+  if (S && k in S) e.target.value = S[k];
+});
 function applyPickedSetting(id, next) {
   if (!next) return;
   const changed = !S || S[id] !== next[id];
@@ -546,8 +580,28 @@ $('#pickPython').addEventListener('click', async () => applyPickedSetting('pytho
 $('#resetPython').addEventListener('click', async () => applyPickedSetting('pythonCmd', await window.pet.resetPython()));
 $('#pickT3App').addEventListener('click', async () => applyPickedSetting('t3App', await window.pet.pickT3App()));
 $('#resetT3App').addEventListener('click', async () => applyPickedSetting('t3App', await window.pet.resetT3App()));
-$('#dataSource').addEventListener('change', e => save({ dataSource: e.target.value }));
-$('#scale').addEventListener('input', e => save({ scale: Number(e.target.value) }));
+$('#dataSource').addEventListener('change', async e => {
+  await save({ dataSource: e.target.value });
+  if (S) e.target.value = S.dataSource || 'auto';
+});
+let scaleSaveTimer = null;
+let pendingScale = null;
+function flushScaleSave() {
+  if (scaleSaveTimer) { clearTimeout(scaleSaveTimer); scaleSaveTimer = null; }
+  if (pendingScale === null) return;
+  const v = pendingScale;
+  pendingScale = null;
+  save({ scale: v }).then(() => { if (S && 'scale' in S && pendingScale === null) $('#scale').value = S.scale; });
+}
+$('#scale').addEventListener('input', e => {
+  pendingScale = Number(e.target.value);
+  clearTimeout(scaleSaveTimer);
+  scaleSaveTimer = setTimeout(flushScaleSave, 120);
+});
+$('#scale').addEventListener('change', e => {
+  pendingScale = Number(e.target.value);
+  flushScaleSave();
+});
 $('#showPet').addEventListener('change', async e => applyPetVisibility(await window.pet.setPetVisible(e.target.checked, 'settings switch')));
 $('#resetPet').addEventListener('click', async () => { applyPetVisibility(await window.pet.resetPet()); say('The pet is back in the bottom-right corner.', 'ok'); });
 for (const id of ['sound', 'autoFallback', 'openAtLogin', 'normalizeSize']) $('#' + id).addEventListener('change', async e => {
@@ -561,7 +615,10 @@ $('#motionSeg').addEventListener('click', e => {
   save({ motion: b.dataset.v });
 });
 for (const el of document.querySelectorAll('[data-notify]')) {
-  el.addEventListener('change', () => save({ notify: { ...S.notify, [el.dataset.notify]: el.checked } }));
+  el.addEventListener('change', () => {
+    const baseNotify = (S && S.notify) || {};
+    save({ notify: { ...baseNotify, [el.dataset.notify]: el.checked } });
+  });
 }
 for (const b of document.querySelectorAll('[data-savekey]')) {
   b.addEventListener('click', async () => {

@@ -78,9 +78,12 @@ function measureRows(dataUrl, atlas) {
   });
 }
 
+let configGen = 0;
 async function applyConfig(c) {
+  const gen = ++configGen;
   cfg = c;
   if (!cfg.pet) {
+    rowScale = {};
     sprite.className = 'nopet';
     sprite.style.cssText = '';
     return;
@@ -92,7 +95,9 @@ async function applyConfig(c) {
   sprite.style.height = Math.round(a.cellHeight * s) + 'px';
   sprite.style.backgroundImage = `url("${cfg.pet.dataUrl || cfg.pet.url}")`;
   sprite.style.backgroundSize = `${a.width * s}px auto`; // auto height: 8x9 and 8x11 (v2) sheets both keep their aspect
-  rowScale = cfg.normalizeSize === false ? {} : await measureRows(cfg.pet.dataUrl || cfg.pet.url, a);
+  const measured = cfg.normalizeSize === false ? {} : await measureRows(cfg.pet.dataUrl || cfg.pet.url, a);
+  if (gen !== configGen) return;
+  rowScale = measured;
   restart();
 }
 
@@ -373,7 +378,11 @@ sprite.addEventListener('pointerup', e => {
   const moved = drag.moved;
   drag = null;
   sprite.classList.remove('dragging');
-  sprite.releasePointerCapture(e.pointerId);
+  try {
+    if (typeof sprite.hasPointerCapture !== 'function' || sprite.hasPointerCapture(e.pointerId)) {
+      sprite.releasePointerCapture(e.pointerId);
+    }
+  } catch {}
   if (moved) {
     override = null;
     restart();
