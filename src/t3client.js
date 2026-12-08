@@ -307,11 +307,21 @@ class T3Client {
    * @param {(name: string) => object|null} o.loadSecret   returns a stored credential object or null
    * @param {(name: string, value: object|null) => void} o.saveSecret
    * @param {(line: string) => void} [o.log]
+   * @param {string} [o.readTtl]
+   * @param {string} [o.readLabel]
    */
-  constructor({ loadSecret, saveSecret, log = () => {} }) {
+  constructor({ loadSecret, saveSecret, log = () => {}, readTtl = '30d', readLabel = READ_LABEL }) {
+    if (typeof readTtl !== 'string' || !readTtl.trim() || /[\0\r\n]/.test(readTtl)) {
+      throw new Error('Invalid T3Client readTtl');
+    }
+    if (typeof readLabel !== 'string' || !readLabel.trim() || /[\0\r\n]/.test(readLabel)) {
+      throw new Error('Invalid T3Client readLabel');
+    }
     this.loadSecret = loadSecret;
     this.saveSecret = saveSecret;
     this.log = log;
+    this.readTtl = readTtl.trim();
+    this.readLabel = readLabel.trim();
     this.home = t3Home();
     this.sessions = {};
     this.lastIssueAttempt = 0;
@@ -511,7 +521,7 @@ class T3Client {
       let cred;
       try {
         if (!this.cliAvailable()) throw new McpError(`T3's command-line tool was not found at ${this.cliPath}. Restart or update T3 Code so it installs it, then click Check again.`, { code: 'no_cli' });
-        cred = await this.issueSession(['--subject', 'mcp-client', '--scope', 'orchestration:read', '--ttl', '30d', '--label', READ_LABEL]);
+        cred = await this.issueSession(['--subject', 'mcp-client', '--scope', 'orchestration:read', '--ttl', this.readTtl, '--label', this.readLabel]);
       } catch (e) {
         this.lastIssueError = e;
         throw e;

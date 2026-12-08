@@ -6,7 +6,7 @@ const readline = require('readline');
 const { StringDecoder } = require('string_decoder');
 const { IS_WIN, killTree, resolveCodexCommand } = require('./platform');
 
-const ALLOWED_SANDBOXES = new Set(['read-only', 'workspace-write', 'danger-full-access']);
+const ALLOWED_SANDBOXES = new Set(['read-only', 'workspace-write']);
 const ALLOWED_ENV_KEYS = [
   'PATH', 'HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA',
   'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME',
@@ -203,8 +203,10 @@ class CodexAppServer {
 
   /** Run one turn to completion. Returns { threadId, turn, items } where items are bounded completed thread items. */
   async runTurn({ cwd, model, text, timeoutMs = 60 * 60e3, sandbox = 'workspace-write', approvalPolicy = 'never' }) {
-    const safeSandbox = ALLOWED_SANDBOXES.has(sandbox) ? sandbox : 'workspace-write';
-    const params = { cwd, approvalPolicy: approvalPolicy || 'never', sandbox: safeSandbox };
+    if (!ALLOWED_SANDBOXES.has(sandbox)) {
+      throw new Error(`Unsupported Codex sandbox mode: ${sandbox}`);
+    }
+    const params = { cwd, approvalPolicy: approvalPolicy || 'never', sandbox };
     if (model) params.model = model;
     let started;
     try {

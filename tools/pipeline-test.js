@@ -1,7 +1,7 @@
 // Offline test of the API-fallback pipeline: hatch-pet prepare -> image jobs -> frame extraction ->
 // atlas -> validation -> contact sheet -> packaging. The image step is replaced by simple synthetic
 // strips (a drawn blob that bobs from frame to frame), so no API is called and nothing is spent.
-// Run: node tools/pipeline-test.js [output dir]
+// Run: node tools/pipeline-test.js [output dir] [--keep]
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -9,9 +9,36 @@ const { spawnSync } = require('child_process');
 const { PetBuilder } = require('../src/builder');
 const { defaultPython } = require('../src/platform');
 
-const out = path.resolve(process.argv[2] || fs.mkdtempSync(path.join(os.tmpdir(), 't3pet-pipe-')));
-const stripsDir = path.join(out, 'fake-strips');
-fs.mkdirSync(stripsDir, { recursive: true });
+function usage() {
+  console.error('Usage: node tools/pipeline-test.js [output dir] [--keep]');
+}
+
+let keep = false;
+const positional = [];
+for (const a of process.argv.slice(2)) {
+  if (a === '--keep') {
+    keep = true;
+  } else if (a === '--help' || a === '-h') {
+    usage();
+    process.exit(0);
+  } else if (a.startsWith('--')) {
+    console.error(`Unknown flag: ${a}`);
+    usage();
+    process.exit(1);
+  } else {
+    positional.push(a);
+  }
+}
+if (positional.length > 1) {
+  console.error('Too many positional arguments.');
+  usage();
+  process.exit(1);
+}
+
+const autoCreated = !positional[0];
+const out = autoCreated
+  ? fs.mkdtempSync(path.join(os.tmpdir(), 't3pet-pipe-'))
+  : path.resolve(positional[0]);
 
 // Draw fake "generated" strips on magenta, one blob per frame slot, like an image model would.
 const py = `
@@ -34,29 +61,56 @@ blob(ImageDraw.Draw(base), 512, 540, 3.2)
 base.save(f'{out}/base.png')
 print('strips ok')
 `;
-const pyCmd = defaultPython();
-const r = spawnSync(pyCmd, ['-c', py, stripsDir], { encoding: 'utf8' });
-if (r.status !== 0) { console.error(r.stderr || r.error); process.exit(1); }
 
-const settings = { pythonCmd: pyCmd, apiConcurrency: 3 };
-const b = new PetBuilder({ runsDir: path.join(out, 'runs'), petsDir: path.join(out, 'pets'), getKey: () => 'offline', getSettings: () => settings });
-// Simulate a FAL outage on one pose: that pose must come from Venice, the rest from FAL.
-b.generateJob = async (_runDir, job, provider) => {
-  if (provider === 'fal' && job.id === 'waving') throw new Error('simulated FAL outage');
-  return fs.readFileSync(path.join(stripsDir, job.id + '.png'));
-};
-b.on('update', () => {});
-const t0 = Date.now();
-b.buildWithApi({ name: 'Pipeline Test', description: 'Offline pipeline test pet.', notes: 'cat', style: 'auto' }, 'pipeline-test', ['fal', 'venice'])
-  .then(res => {
+(async () => {
+  const pyCmd = defaultPython();
+  const settings = { pythonCmd: pyCmd, apiConcurrency: 3 };
+  const b = new PetBuilder({
+    runsDir: path.join(out, 'runs'),
+    petsDir: path.join(out, 'pets'),
+    getKey: () => 'offline',
+    getSettings: () => settings,
+  });
+  b.on('update', () => {});
+
+  try {
+    const stripsDir = path.join(out, 'fake-strips');
+    fs.mkdirSync(stripsDir, { recursive: true });
+    const r = spawnSync(pyCmd, ['-c', py, stripsDir], { encoding: 'utf8', shell: false });
+    if (r.error) throw new Error(`Failed to launch ${pyCmd}: ${r.error.message}`);
+    if (r.status !== 0) throw new Error((r.stderr || '').trim() || `${pyCmd} exited with code ${r.status}`);
+
+    // Simulate a FAL outage on one pose: that pose must come from Venice, the rest from FAL.
+    b.generateJob = async (_runDir, job, provider) => {
+      if (provider === 'fal' && job.id === 'waving') throw new Error('simulated FAL outage');
+      return fs.readFileSync(path.join(stripsDir, job.id + '.png'));
+    };
+
+    const t0 = Date.now();
+    const res = await b.buildWithApi(
+      { name: 'Pipeline Test', description: 'Offline pipeline test pet.', notes: 'cat', style: 'auto' },
+      'pipeline-test',
+      ['fal', 'venice']
+    );
     const v = JSON.parse(fs.readFileSync(path.join(res.runDir, 'final', 'validation.json'), 'utf8'));
     console.log('package:', res.petDir);
     console.log('files:', fs.readdirSync(res.petDir).join(', '));
     console.log('contact sheet:', res.contactSheet);
     console.log('validation ok:', v.ok, '| errors:', JSON.stringify(v.errors || []).slice(0, 300));
+    if (!v.ok) throw new Error('validation failed: ' + JSON.stringify(v.errors || []));
     const jobs = JSON.parse(fs.readFileSync(path.join(res.runDir, 'imagegen-jobs.json'), 'utf8')).jobs;
     console.log('sources:', jobs.map(j => j.source_path).join(', '));
-    if (jobs.find(j => j.id === 'waving').source_path !== 'venice:waving') throw new Error('per-image fallback did not use Venice');
+    if (jobs.find(j => j.id === 'waving').source_path !== 'venice:waving') {
+      throw new Error('per-image fallback did not use Venice');
+    }
     console.log('took', Math.round((Date.now() - t0) / 1000) + 's');
-  })
-  .catch(e => { console.error('PIPELINE FAILED:', e.message); console.error(b.state.log.slice(-25).join('\n')); process.exit(1); });
+  } catch (e) {
+    console.error('PIPELINE FAILED:', e && e.message ? e.message : String(e));
+    if (b.state.log.length) console.error(b.state.log.slice(-25).join('\n'));
+    process.exitCode = 1;
+  } finally {
+    if (autoCreated && !keep) {
+      try { fs.rmSync(out, { recursive: true, force: true }); } catch {}
+    }
+  }
+})();

@@ -9,7 +9,7 @@
     "check": "node tools/electron-node.js tools/check.js",
     "snapshot": "node tools/electron-node.js tools/snapshot.js",
     "test:pipeline": "node tools/pipeline-test.js",
-    "icons": "python tools/make-icons.py",
+    "icons": "node tools/run-icons.js",
     "dist:win": "electron-builder --win",
     "dist:mac": "electron-builder --mac"
   },

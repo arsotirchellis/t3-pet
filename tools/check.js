@@ -1,15 +1,22 @@
-// Self-check for the watcher logic, using a synthetic copy of T3's schema (never the real database).
+// Self-check for the watcher logic, state rules, and security/reliability regression suite
+// (uses synthetic SQLite schemas and offline mocks; never touches the real T3 database).
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const assert = require('assert');
 const { DatabaseSync } = require('node:sqlite');
 const w = require('../src/watcher');
+const runExtendedSuite = require('./check-suite');
+
+const now = Date.now();
+const iso = m => new Date(now + m * 60000).toISOString();
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 't3pet-check-'));
 const dbPath = path.join(dir, 'state.sqlite');
-const db = new DatabaseSync(dbPath);
-db.exec(`
+let db;
+try {
+  db = new DatabaseSync(dbPath);
+  db.exec(`
 create table projection_projects (project_id text primary key, title text, deleted_at text);
 create table orchestration_v2_projection_threads (thread_id text primary key, project_id text, title text, updated_at text, archived_at text, deleted_at text, payload_json text);
 create table orchestration_v2_projection_runs (run_id text primary key, thread_id text, ordinal int, status text, requested_at text, completed_at text);
@@ -17,57 +24,56 @@ create table orchestration_v2_projection_runtime_requests (runtime_request_id te
 create table orchestration_v2_projection_turn_items (turn_item_id text primary key, thread_id text, type text, status text, updated_at text, payload_json text);
 create table orchestration_v2_projection_messages (message_id text primary key, thread_id text, role text, created_at text, payload_json text);
 `);
-const now = Date.now();
-const iso = m => new Date(now + m * 60000).toISOString();
-db.prepare('insert into projection_projects values (?,?,null)').run('p1', 'Demo project');
-const thread = (id, title, payload = {}) =>
-  db.prepare('insert into orchestration_v2_projection_threads values (?,?,?,?,null,null,?)').run(id, 'p1', title, iso(-1), JSON.stringify({ lineage: { parentThreadId: null }, lastVisitedAt: iso(-30), ...payload }));
-const run = (tid, ord, status, completed) =>
-  db.prepare('insert or replace into orchestration_v2_projection_runs values (?,?,?,?,?,?)').run(`run:${tid}:${ord}`, tid, ord, status, iso(-20), completed);
-const msg = (tid, id, text, at) =>
-  db.prepare('insert into orchestration_v2_projection_messages values (?,?,?,?,?)').run(id, tid, 'assistant', at, JSON.stringify({ text }));
+  db.prepare('insert into projection_projects values (?,?,null)').run('p1', 'Demo project');
+  const thread = (id, title, payload = {}) =>
+    db.prepare('insert into orchestration_v2_projection_threads values (?,?,?,?,null,null,?)').run(id, 'p1', title, iso(-1), JSON.stringify({ lineage: { parentThreadId: null }, lastVisitedAt: iso(-30), ...payload }));
+  const run = (tid, ord, status, completed) =>
+    db.prepare('insert or replace into orchestration_v2_projection_runs values (?,?,?,?,?,?)').run(`run:${tid}:${ord}`, tid, ord, status, iso(-20), completed);
+  const msg = (tid, id, text, at) =>
+    db.prepare('insert into orchestration_v2_projection_messages values (?,?,?,?,?)').run(id, tid, 'assistant', at, JSON.stringify({ text }));
 
-thread('A', 'Build feature');            run('A', 1, 'running', null);
-thread('B', 'Write report');             run('B', 1, 'completed', iso(-5)); msg('B', 'mB', 'Report done. Should I send it to the team?', iso(-5));
-thread('C', 'Old seen task');            run('C', 1, 'completed', iso(-40));
-thread('D', 'Deploy');                   run('D', 1, 'running', null);
-thread('thread:subagent:x', 'Child', { lineage: { parentThreadId: 'A' } }); run('thread:subagent:x', 1, 'running', null);
-thread('E', 'Git status');               run('E', 1, 'completed', iso(-5)); msg('E', 'mE', 'Changed files: audit/, ?? new.txt. All committed.', iso(-5));
+  thread('A', 'Build feature');            run('A', 1, 'running', null);
+  thread('B', 'Write report');             run('B', 1, 'completed', iso(-5)); msg('B', 'mB', 'Report done. Should I send it to the team?', iso(-5));
+  thread('C', 'Old seen task');            run('C', 1, 'completed', iso(-40));
+  thread('D', 'Deploy');                   run('D', 1, 'running', null);
+  thread('thread:subagent:x', 'Child', { lineage: { parentThreadId: 'A' } }); run('thread:subagent:x', 1, 'running', null);
+  thread('E', 'Git status');               run('E', 1, 'completed', iso(-5)); msg('E', 'mE', 'Changed files: audit/, ?? new.txt. All committed.', iso(-5));
 
-const s1 = w.readSnapshot({ dbPath });
-assert.ok(s1.ok, s1.error);
-const st = id => (s1.threads.find(t => t.id === id) || {}).state;
-assert.strictEqual(st('A'), 'running');
-assert.strictEqual(st('B'), 'needs-reply');
-assert.strictEqual(st('C'), 'idle');
-assert.strictEqual(st('E'), 'done', '"??" in git output must not count as a question');
-assert.ok(!s1.threads.find(t => t.id === 'thread:subagent:x'), 'child threads are hidden');
-assert.strictEqual(w.diffSnapshots(null, s1).length, 0, 'no notifications for the first snapshot');
-assert.strictEqual(w.petMood(s1).anim, 'waiting');
+  const s1 = w.readSnapshot({ dbPath });
+  assert.ok(s1.ok, s1.error);
+  const st = id => (s1.threads.find(t => t.id === id) || {}).state;
+  assert.strictEqual(st('A'), 'running');
+  assert.strictEqual(st('B'), 'needs-reply');
+  assert.strictEqual(st('C'), 'idle');
+  assert.strictEqual(st('E'), 'done', '"??" in git output must not count as a question');
+  assert.ok(!s1.threads.find(t => t.id === 'thread:subagent:x'), 'child threads are hidden');
+  assert.strictEqual(w.diffSnapshots(null, s1).length, 0, 'no notifications for the first snapshot');
+  assert.strictEqual(w.petMood(s1).anim, 'waiting');
 
-// Transitions: A finishes, D asks for approval.
-run('A', 1, 'completed', iso(0));
-msg('A', 'mA', 'Feature built and tests pass.', iso(0));
-db.prepare('insert into orchestration_v2_projection_runtime_requests values (?,?,?,?,?,null,?)').run('r1', 'D', 'command', 'pending', iso(0), JSON.stringify({ prompt: 'Allow npm publish?' }));
-const s2 = w.readSnapshot({ dbPath });
-const ev = w.diffSnapshots(s1, s2).map(e => e.kind + ':' + e.thread.id).sort();
-assert.deepStrictEqual(ev, ['done:A', 'waiting:D']);
-assert.strictEqual(s2.threads.find(t => t.id === 'D').detail, 'Allow npm publish?');
+  // Transitions: A finishes, D asks for approval.
+  run('A', 1, 'completed', iso(0));
+  msg('A', 'mA', 'Feature built and tests pass.', iso(0));
+  db.prepare('insert into orchestration_v2_projection_runtime_requests values (?,?,?,?,?,null,?)').run('r1', 'D', 'command', 'pending', iso(0), JSON.stringify({ prompt: 'Allow npm publish?' }));
+  const s2 = w.readSnapshot({ dbPath });
+  const ev = w.diffSnapshots(s1, s2).map(e => e.kind + ':' + e.thread.id).sort();
+  assert.deepStrictEqual(ev, ['done:A', 'waiting:D']);
+  assert.strictEqual(s2.threads.find(t => t.id === 'D').detail, 'Allow npm publish?');
 
-// A pending approval as a turn item also counts; resolving it clears the waiting state.
-db.prepare('update orchestration_v2_projection_runtime_requests set status=?, resolved_at=? where runtime_request_id=?').run('resolved', iso(1), 'r1');
-db.prepare('insert into orchestration_v2_projection_turn_items values (?,?,?,?,?,?)').run('ti1', 'A', 'approval_request', 'running', iso(1), JSON.stringify({ prompt: 'Approve file write' }));
-const s3 = w.readSnapshot({ dbPath });
-assert.strictEqual(s3.threads.find(t => t.id === 'A').state, 'waiting');
-assert.strictEqual(s3.threads.find(t => t.id === 'D').state, 'running');
+  // A pending approval as a turn item also counts; resolving it clears the waiting state.
+  db.prepare('update orchestration_v2_projection_runtime_requests set status=?, resolved_at=? where runtime_request_id=?').run('resolved', iso(1), 'r1');
+  db.prepare('insert into orchestration_v2_projection_turn_items values (?,?,?,?,?,?)').run('ti1', 'A', 'approval_request', 'running', iso(1), JSON.stringify({ prompt: 'Approve file write' }));
+  const s3 = w.readSnapshot({ dbPath });
+  assert.strictEqual(s3.threads.find(t => t.id === 'A').state, 'waiting');
+  assert.strictEqual(s3.threads.find(t => t.id === 'D').state, 'running');
 
-// Visiting a finished thread marks it seen.
-db.prepare('update orchestration_v2_projection_threads set payload_json=? where thread_id=?').run(JSON.stringify({ lineage: {}, lastVisitedAt: iso(0) }), 'B');
-const s4 = w.readSnapshot({ dbPath });
-assert.strictEqual(s4.threads.find(t => t.id === 'B').state, 'idle');
-
-db.close();
-fs.rmSync(dir, { recursive: true, force: true });
+  // Visiting a finished thread marks it seen.
+  db.prepare('update orchestration_v2_projection_threads set payload_json=? where thread_id=?').run(JSON.stringify({ lineage: {}, lastVisitedAt: iso(0) }), 'B');
+  const s4 = w.readSnapshot({ dbPath });
+  assert.strictEqual(s4.threads.find(t => t.id === 'B').state, 'idle');
+} finally {
+  try { if (db) db.close(); } catch {}
+  try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+}
 console.log('database fallback checks passed');
 
 // ---- State rules for threads read through T3's MCP tools (all machines) ----
@@ -129,3 +135,9 @@ assert.strictEqual(w.isChildThread('a', { lineage: { parentThreadId: 'p', relati
 assert.strictEqual(w.isChildThread('a', { lineage: { parentThreadId: 'p', relationshipToParent: 'subagent' } }), true, 'a sub-task is a child (database)');
 assert.strictEqual(w.isChildThread('thread:subagent:1', {}), true, 'a sub-task id is a child (database)');
 console.log('state rule checks passed');
+
+// ---- Extended unit & security regression suite ----
+runExtendedSuite().catch(err => {
+  console.error(err);
+  process.exit(1);
+});

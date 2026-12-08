@@ -158,13 +158,15 @@ def write_tray_templates():
 
 
 def main():
-    src = Image.open(SRC)
-    tile_824 = tile_from_source(src, 824)
-    macos_hig_canvas(tile_824).save(OUT / "icon-1024.png")
+    if not SRC.exists():
+        raise SystemExit(f"Missing source artwork: {SRC}")
+    with Image.open(SRC) as src:
+        tile_824 = tile_from_source(src, 824)
+        macos_hig_canvas(tile_824).save(OUT / "icon-1024.png")
 
-    tile_512 = tile_from_source(src, 512)
-    tile_512.save(OUT / "icon.png")
-    tile_512.save(OUT / "icon.ico", sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
+        tile_512 = tile_from_source(src, 512)
+        tile_512.save(OUT / "icon.png")
+        tile_512.save(OUT / "icon.ico", sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
 
     write_tray_templates()
     print("icons written to", OUT)

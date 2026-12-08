@@ -150,8 +150,9 @@ function resolveCodexCommand(codexCmd) {
  * with this app's folder and the PATH of the current session, so `codex` and `python3` resolve as in a
  * terminal. Returns true when the agent file matches `on`.
  */
-function setMacDevLoginItem(on, { label, execPath, appPath, envPath }) {
-  const file = path.join(os.homedir(), 'Library', 'LaunchAgents', `${label}.plist`);
+function setMacDevLoginItem(on, { label, execPath, appPath, envPath, agentsDir }) {
+  const dir = agentsDir || path.join(os.homedir(), 'Library', 'LaunchAgents');
+  const file = path.join(dir, `${label}.plist`);
   try {
     if (!on) {
       fs.rmSync(file, { force: true });
