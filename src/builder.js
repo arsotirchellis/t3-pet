@@ -8,7 +8,7 @@ const fs = require('fs');
 const path = require('path');
 const { CODEX_HOME, CODEX_PETS, readPet } = require('./pets');
 const { CodexAppServer } = require('./codex-appserver');
-const { killTree, defaultPython } = require('./platform');
+const { killTree, defaultPython, IS_WIN } = require('./platform');
 
 const HATCH_DIR = path.join(CODEX_HOME, 'skills', 'hatch-pet');
 const SCRIPTS = path.join(HATCH_DIR, 'scripts');
@@ -16,6 +16,20 @@ const QUOTA_RE = /usage limit|quota|rate.?limit|insufficient|too many requests|\
 const ALLOWED_STYLES = new Set(['auto', 'pixel', 'plush', 'clay', 'sticker', 'flat-vector', '3d-toy', 'painterly']);
 const ALLOWED_REF_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp']);
 const ALLOWED_SHEET_EXTS = new Set(['.webp', '.png']);
+const KNOWN_PYTHON_CMDS = new Set(['py', 'python', 'python3']);
+
+function resolvePythonInvocation(pythonCmd) {
+  const raw = (typeof pythonCmd === 'string' && pythonCmd.trim()) ? pythonCmd.trim() : defaultPython();
+  if (/[\x00-\x1F\x7F]/.test(raw)) throw new Error('Invalid Python command.');
+  if (raw === 'py -3') return { cmd: 'py', pre: ['-3'] };
+  if (KNOWN_PYTHON_CMDS.has(raw)) return { cmd: raw, pre: [] };
+  let isFile = false;
+  try { isFile = fs.existsSync(raw) && fs.statSync(raw).isFile(); } catch {}
+  if (!isFile || (IS_WIN && !raw.toLowerCase().endsWith('.exe'))) {
+    throw new Error(`Configured Python executable was not found: ${raw}`);
+  }
+  return { cmd: raw, pre: [] };
+}
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const slug = s => String(s || 'pet').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'pet';
@@ -142,7 +156,7 @@ class PetBuilder extends EventEmitter {
 
   async py(script, args, cwd) {
     const s = this.getSettings();
-    const [cmd, ...pre] = (s.pythonCmd || defaultPython()).split(' ');
+    const { cmd, pre } = resolvePythonInvocation(s.pythonCmd);
     const r = await this.run(cmd, [...pre, path.join(SCRIPTS, script), ...args], { cwd });
     if (r.code !== 0) throw new Error(`${script} exited with code ${r.code}`);
     return r.out;
@@ -457,7 +471,7 @@ class PetBuilder extends EventEmitter {
 
   async toPng(file) {
     const s = this.getSettings();
-    const [cmd, ...pre] = (s.pythonCmd || defaultPython()).split(' ');
+    const { cmd, pre } = resolvePythonInvocation(s.pythonCmd);
     const r = await this.run(cmd, [...pre, '-c', 'import sys;from PIL import Image;Image.open(sys.argv[1]).convert("RGBA").save(sys.argv[1],"PNG")', file]);
     if (r.code !== 0) throw new Error('Could not convert the generated image to PNG.');
   }
@@ -468,7 +482,7 @@ class PetBuilder extends EventEmitter {
     if (fs.existsSync(p)) return p;
     fs.mkdirSync(path.dirname(p), { recursive: true });
     const s = this.getSettings();
-    const [cmd, ...pre] = (s.pythonCmd || defaultPython()).split(' ');
+    const { cmd, pre } = resolvePythonInvocation(s.pythonCmd);
     const r = await this.run(cmd, [...pre, '-c', 'import sys;from PIL import Image;Image.new("RGB",(1024,1024),sys.argv[2]).save(sys.argv[1])', p, color]);
     if (r.code !== 0) throw new Error('Could not create a blank canvas image.');
     return p;

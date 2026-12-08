@@ -1,5 +1,7 @@
 const $ = s => document.querySelector(s);
 const esc = s => String(s || '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+window.addEventListener('dragover', e => e.preventDefault());
+window.addEventListener('drop', e => e.preventDefault());
 const ico = name => window.ICONS[name] || '';
 const THIS_MACHINE = window.pet.platform === 'darwin' ? 'This Mac' : 'This PC';
 const params = new URLSearchParams(location.search);
@@ -367,7 +369,10 @@ $('#bannerEnable').addEventListener('click', async () => {
   const r = await window.pet.enableActions();
   $('#bannerEnable').disabled = false;
   $('#bannerEnable').textContent = 'Turn on';
-  if (!r.ok) return say(r.error, 'error');
+  if (!r.ok) {
+    if (!r.cancelled) say(r.error, 'error');
+    return;
+  }
   actionsHint = false;
   render();
 });
@@ -453,13 +458,15 @@ window.pet.onBuilder(renderBuilder);
 window.pet.builderStatus().then(renderBuilder);
 
 // ---------- settings ----------
-const TEXT = ['falModel', 'veniceEditModel', 'veniceModel', 'pythonCmd', 'codexModel', 't3App'];
+const TEXT = ['falModel', 'veniceEditModel', 'veniceModel', 'codexModel'];
 const NUM = ['pollMs', 'remotePollMs', 'lookbackHours'];
 let S = null;
 window.pet.settings().then(v => { if (!S) S = v; }); // the bell button on tasks reads the mute list
 async function loadSettings() {
   S = await window.pet.settings();
   for (const k of TEXT) $('#' + k).value = S[k] || '';
+  $('#pythonCmd').value = S.pythonCmd || '';
+  $('#t3App').value = S.t3App || '';
   for (const k of NUM) $('#' + k).value = S[k];
   $('#dataSource').value = S.dataSource || 'auto';
   $('#scale').value = S.scale;
@@ -481,7 +488,7 @@ async function loadSettings() {
   if ($('#actOn')) $('#actOn').addEventListener('click', async () => {
     $('#actOn').disabled = true;
     const r = await window.pet.enableActions();
-    if (!r.ok) say(r.error, 'error');
+    if (!r.ok && !r.cancelled) say(r.error, 'error');
     loadSettings();
   });
   if ($('#actOff')) $('#actOff').addEventListener('click', async () => { await window.pet.disableActions(); loadSettings(); });
@@ -524,11 +531,25 @@ async function save(patch) {
 }
 for (const k of TEXT) $('#' + k).addEventListener('change', e => save({ [k]: e.target.value.trim() }));
 for (const k of NUM) $('#' + k).addEventListener('change', e => save({ [k]: Number(e.target.value) }));
+function applyPickedSetting(id, next) {
+  if (!next) return;
+  const changed = !S || S[id] !== next[id];
+  S = next;
+  $('#' + id).value = S[id] || '';
+  if (changed) $('#saved').textContent = 'Saved ' + new Date().toLocaleTimeString();
+}
+$('#pickPython').addEventListener('click', async () => applyPickedSetting('pythonCmd', await window.pet.pickPython()));
+$('#resetPython').addEventListener('click', async () => applyPickedSetting('pythonCmd', await window.pet.resetPython()));
+$('#pickT3App').addEventListener('click', async () => applyPickedSetting('t3App', await window.pet.pickT3App()));
+$('#resetT3App').addEventListener('click', async () => applyPickedSetting('t3App', await window.pet.resetT3App()));
 $('#dataSource').addEventListener('change', e => save({ dataSource: e.target.value }));
 $('#scale').addEventListener('input', e => save({ scale: Number(e.target.value) }));
 $('#showPet').addEventListener('change', async e => applyPetVisibility(await window.pet.setPetVisible(e.target.checked, 'settings switch')));
 $('#resetPet').addEventListener('click', async () => { applyPetVisibility(await window.pet.resetPet()); say('The pet is back in the bottom-right corner.', 'ok'); });
-for (const id of ['sound', 'autoFallback', 'openAtLogin', 'normalizeSize']) $('#' + id).addEventListener('change', e => save({ [id]: e.target.checked }));
+for (const id of ['sound', 'autoFallback', 'openAtLogin', 'normalizeSize']) $('#' + id).addEventListener('change', async e => {
+  await save({ [id]: e.target.checked });
+  if (id === 'openAtLogin' && S) $('#openAtLogin').checked = !!S.openAtLogin;
+});
 $('#motionSeg').addEventListener('click', e => {
   const b = e.target.closest('button[data-v]');
   if (!b) return;

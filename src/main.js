@@ -1,6 +1,6 @@
 // T3 Pet: a desktop companion for T3 Code. Shows a Codex-compatible pet that reacts to T3 threads
 // on this computer and on every linked environment.
-const { app, BrowserWindow, ipcMain, Tray, Menu, Notification, screen, safeStorage, nativeImage, shell, dialog, powerMonitor } = require('electron');
+const { app, BrowserWindow, ipcMain, Tray, Menu, Notification, screen, safeStorage, nativeImage, shell, dialog, powerMonitor, session } = require('electron');
 const fs = require('fs');
 const path = require('path');
 const { pathToFileURL } = require('url');
@@ -25,6 +25,8 @@ const SETTINGS_FILE = path.join(USER_DIR, 'settings.json');
 const RUNS_DIR = path.join(USER_DIR, 'pet-runs');
 const ASSETS = path.join(__dirname, '..', 'assets');
 const ICON = path.join(ASSETS, 'icon.png');
+const PET_PAGE_URL = pathToFileURL(path.join(__dirname, 'renderer', 'pet.html')).href;
+const PANEL_PAGE_URL = pathToFileURL(path.join(__dirname, 'renderer', 'panel.html')).href;
 
 const DEFAULTS = {
   petId: 'dut',          // the bundled default pet
@@ -274,7 +276,13 @@ function createPetWindow() {
     transparent: true, frame: false, resizable: false, movable: true, skipTaskbar: true,
     alwaysOnTop: true, hasShadow: false, focusable: true, show: false, backgroundColor: '#00000000',
     title: 'T3 Pet', fullscreenable: false,
-    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false },
+    webPreferences: {
+      preload: path.join(__dirname, 'preload-pet.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      webSecurity: true,
+    },
   });
   petWin.setAlwaysOnTop(true, 'floating');
   if (IS_MAC) petWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
@@ -329,7 +337,13 @@ function openPanel(tab = 'tasks') {
     backgroundColor: '#00000000', hasShadow: !IS_WIN,
     ...(IS_MAC ? { vibrancy: 'popover', visualEffectState: 'active' } : {}),
     title: 'T3 Pet', icon: ICON,
-    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false },
+    webPreferences: {
+      preload: path.join(__dirname, 'preload-panel.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      webSecurity: true,
+    },
   });
   panelWin.setAlwaysOnTop(true, 'floating');
   if (process.env.T3PET_DEBUG) {
@@ -494,36 +508,78 @@ function setPet(id) {
 }
 
 // ---------------- IPC ----------------
-ipcMain.handle('pet:config', () => petConfig());
-ipcMain.handle('tasks:get', () => ({ snapshot, mood: watcher.petMood(snapshot) }));
-ipcMain.handle('tasks:refresh', async () => {
+function stripUrlQueryHash(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl) return '';
+  try {
+    const u = new URL(rawUrl);
+    u.search = '';
+    u.hash = '';
+    return u.href;
+  } catch {
+    return '';
+  }
+}
+
+function samePageUrl(a, b) {
+  return IS_WIN ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+function isAllowedSender(event, target) {
+  if (!event || !event.sender || event.sender.isDestroyed()) return false;
+  if (!event.senderFrame || event.senderFrame !== event.sender.mainFrame) return false;
+  const frameUrl = stripUrlQueryHash(event.senderFrame.url);
+  const isPet = !!(petWin && !petWin.isDestroyed() && event.sender === petWin.webContents && samePageUrl(frameUrl, PET_PAGE_URL));
+  const isPanel = !!(panelWin && !panelWin.isDestroyed() && event.sender === panelWin.webContents && samePageUrl(frameUrl, PANEL_PAGE_URL));
+  if (target === 'pet') return isPet;
+  if (target === 'panel') return isPanel;
+  if (target === 'either') return isPet || isPanel;
+  return false;
+}
+
+function handleIpc(channel, target, handler) {
+  ipcMain.handle(channel, (event, ...args) => {
+    if (!isAllowedSender(event, target)) throw new Error('Unauthorized IPC sender');
+    return handler(event, ...args);
+  });
+}
+
+function onIpc(channel, target, handler) {
+  ipcMain.on(channel, (event, ...args) => {
+    if (!isAllowedSender(event, target)) return;
+    handler(event, ...args);
+  });
+}
+
+handleIpc('pet:config', 'either', () => petConfig());
+handleIpc('tasks:get', 'either', () => ({ snapshot, mood: watcher.petMood(snapshot) }));
+handleIpc('tasks:refresh', 'panel', async () => {
   await pollNow();
   return { snapshot, mood: watcher.petMood(snapshot) };
 });
-ipcMain.on('pet:mouse', (_e, capture) => { if (petWin) petWin.setIgnoreMouseEvents(!capture, { forward: true }); });
-ipcMain.on('pet:drag', (_e, d) => {
+onIpc('pet:mouse', 'pet', (_e, capture) => { if (petWin) petWin.setIgnoreMouseEvents(!capture, { forward: true }); });
+onIpc('pet:drag', 'pet', (_e, d) => {
   if (!petWin || !d || !Number.isFinite(d.dx) || !Number.isFinite(d.dy)) return;
   const p = currentPetPos();
   settings.petPos = { x: Math.round(p.x + d.dx), y: Math.round(p.y + d.dy) };
   applyPetLayout();
 });
-ipcMain.on('pet:dragEnd', () => {
+onIpc('pet:dragEnd', 'pet', () => {
   settings.petPos = currentPetPos();
   settings.position = null;
   saveSettings();
 });
-ipcMain.handle('pet:layout', () => petLayout().sprite);
-ipcMain.on('pet:click', () => togglePanel('tasks'));
-ipcMain.on('pet:menu', () => trayMenu().popup({ window: petWin }));
-ipcMain.on('t3:focus', () => focusT3());
-ipcMain.on('t3:get', () => shell.openExternal('https://github.com/pingdotgg/t3code').catch(() => {}));
-ipcMain.on('t3:openThread', (_e, key) => { if (typeof key === 'string') openThread(key); });
-ipcMain.on('panel:pin', (_e, pinned) => { panelPinned = !!pinned; });
-ipcMain.on('panel:close', () => { if (panelWin) panelWin.hide(); });
-ipcMain.handle('pet:visibility', () => ({ visible: petVisible() }));
-ipcMain.handle('pet:setVisible', (_e, show, source) => { setPetVisible(!!show, typeof source === 'string' ? source.slice(0, 40) : 'panel'); return { visible: petVisible() }; });
-ipcMain.handle('pet:reset', () => { resetPet(); return { visible: petVisible() }; });
-ipcMain.handle('thread:action', async (_e, req) => {
+handleIpc('pet:layout', 'pet', () => petLayout().sprite);
+onIpc('pet:click', 'pet', () => togglePanel('tasks'));
+onIpc('pet:menu', 'pet', () => trayMenu().popup({ window: petWin }));
+onIpc('t3:focus', 'panel', () => focusT3());
+onIpc('t3:get', 'panel', () => shell.openExternal('https://github.com/pingdotgg/t3code').catch(() => {}));
+onIpc('t3:openThread', 'either', (_e, key) => { if (typeof key === 'string') openThread(key); });
+onIpc('panel:pin', 'panel', (_e, pinned) => { panelPinned = !!pinned; });
+onIpc('panel:close', 'panel', () => { if (panelWin) panelWin.hide(); });
+handleIpc('pet:visibility', 'panel', () => ({ visible: petVisible() }));
+handleIpc('pet:setVisible', 'panel', (_e, show, source) => { setPetVisible(!!show, typeof source === 'string' ? source.slice(0, 40) : 'panel'); return { visible: petVisible() }; });
+handleIpc('pet:reset', 'panel', () => { resetPet(); return { visible: petVisible() }; });
+handleIpc('thread:action', 'either', async (_e, req) => {
   const { key, action } = req || {};
   try {
     await tasks.act(String(key), String(action));
@@ -533,18 +589,35 @@ ipcMain.handle('thread:action', async (_e, req) => {
     return { ok: false, error: e.message, needsActions: e.code === 'actions_off' };
   }
 });
-ipcMain.handle('actions:enable', async () => {
+handleIpc('actions:enable', 'panel', async () => {
+  dialogOpen = true;
+  let response;
+  try {
+    const r = await dialog.showMessageBox(panelWin, {
+      type: 'warning',
+      buttons: ['Cancel', 'Enable Full Access'],
+      defaultId: 0,
+      cancelId: 0,
+      title: 'Enable Thread Actions?',
+      message: 'Allow T3 Pet to sign in to T3 Code with full access?',
+      detail: 'Thread actions (settle, mark unread, snooze) require a 30-day full-access sign-in that can also start threads and run commands in T3. You can turn it off or revoke it at any time.',
+    });
+    response = r.response;
+  } finally {
+    dialogOpen = false;
+  }
+  if (response !== 1) return { ok: false, cancelled: true, error: 'Cancelled.' };
   try { await t3.enableActions(); return { ok: true, settings: publicSettings() }; } catch (e) { return { ok: false, error: e.message }; }
 });
-ipcMain.handle('actions:disable', async () => {
+handleIpc('actions:disable', 'panel', async () => {
   await t3.disableActions().catch(() => {});
   return publicSettings();
 });
 
-ipcMain.handle('settings:get', () => publicSettings());
-ipcMain.handle('settings:set', (_e, patch) => {
+handleIpc('settings:get', 'panel', () => publicSettings());
+handleIpc('settings:set', 'panel', (_e, patch) => {
   if (!patch || typeof patch !== 'object') return publicSettings();
-  const allowed = ['motion', 'normalizeSize', 'scale', 'pollMs', 'remotePollMs', 'lookbackHours', 'dataSource', 'preciseLocalUnread', 'notify', 'sound', 'autoFallback', 'fallbackOrder', 'falModel', 'veniceEditModel', 'veniceModel', 'codexCmd', 'codexModel', 'pythonCmd', 'apiConcurrency', 't3DbPath', 't3App', 'openAtLogin', 'muted'];
+  const allowed = ['motion', 'normalizeSize', 'scale', 'pollMs', 'remotePollMs', 'lookbackHours', 'dataSource', 'notify', 'sound', 'autoFallback', 'falModel', 'veniceEditModel', 'veniceModel', 'codexModel', 'openAtLogin', 'muted'];
   for (const k of allowed) if (k in patch) settings[k] = patch[k];
   if ('muted' in patch) { // keep only lists of short strings
     const list = v => (Array.isArray(v) ? v : []).filter(x => typeof x === 'string' && x.length < 400).slice(0, 500);
@@ -553,13 +626,63 @@ ipcMain.handle('settings:set', (_e, patch) => {
   }
   saveSettings();
   if ('openAtLogin' in patch) setLoginItem(!!patch.openAtLogin);
-  if (['pollMs', 't3DbPath', 'lookbackHours', 'dataSource', 'muted'].some(k => k in patch)) startPolling();
+  if (['pollMs', 'lookbackHours', 'dataSource', 'muted'].some(k => k in patch)) startPolling();
   if (['scale', 'motion', 'normalizeSize'].some(k => k in patch)) send(petWin, 'pet:config', petConfig());
   if ('scale' in patch) applyPetLayout();
   return publicSettings();
 });
+handleIpc('settings:pickPython', 'panel', async () => {
+  dialogOpen = true;
+  try {
+    const opts = { title: 'Select Python executable', properties: ['openFile'] };
+    if (IS_WIN) opts.filters = [{ name: 'Executables', extensions: ['exe'] }];
+    const r = await dialog.showOpenDialog(panelWin, opts);
+    if (r.canceled || !r.filePaths || !r.filePaths[0]) return publicSettings();
+    const p = r.filePaths[0];
+    let stat;
+    try { stat = fs.statSync(p); } catch { return publicSettings(); }
+    if (!stat.isFile() || (IS_WIN && !p.toLowerCase().endsWith('.exe'))) return publicSettings();
+    settings.pythonCmd = p;
+    saveSettings();
+    return publicSettings();
+  } finally {
+    dialogOpen = false;
+  }
+});
+handleIpc('settings:resetPython', 'panel', () => {
+  settings.pythonCmd = defaultPython();
+  saveSettings();
+  return publicSettings();
+});
+handleIpc('settings:pickT3App', 'panel', async () => {
+  dialogOpen = true;
+  try {
+    const opts = { title: 'Select T3 Code app', properties: ['openFile'] };
+    if (IS_MAC) opts.filters = [{ name: 'Applications', extensions: ['app'] }];
+    else if (IS_WIN) opts.filters = [{ name: 'Executables', extensions: ['exe'] }];
+    const r = await dialog.showOpenDialog(panelWin, opts);
+    if (r.canceled || !r.filePaths || !r.filePaths[0]) return publicSettings();
+    const p = r.filePaths[0];
+    let stat;
+    try { stat = fs.statSync(p); } catch { return publicSettings(); }
+    const valid = IS_MAC
+      ? (stat.isDirectory() && p.endsWith('.app'))
+      : (stat.isFile() && (!IS_WIN || p.toLowerCase().endsWith('.exe')));
+    if (!valid) return publicSettings();
+    settings.t3App = p;
+    saveSettings();
+    return publicSettings();
+  } finally {
+    dialogOpen = false;
+  }
+});
+handleIpc('settings:resetT3App', 'panel', () => {
+  settings.t3App = defaultT3App();
+  saveSettings();
+  return publicSettings();
+});
 // One mute change at a time, applied to the current list here, so two quick toggles can't undo each other.
-ipcMain.handle('mute:set', (_e, req) => {
+handleIpc('mute:set', 'panel', (_e, req) => {
   const { kind, key, on } = req || {};
   if (!['projects', 'schedules'].includes(kind) || typeof key !== 'string' || key.length > 400) return publicSettings();
   const m = settings.muted || {};
@@ -570,7 +693,7 @@ ipcMain.handle('mute:set', (_e, req) => {
   startPolling();
   return publicSettings();
 });
-ipcMain.handle('keys:set', (_e, { name, value }) => {
+handleIpc('keys:set', 'panel', (_e, { name, value }) => {
   if (!['fal', 'venice'].includes(name)) throw new Error('Unknown key');
   settings.keys = settings.keys || {};
   if (!value) delete settings.keys[name];
@@ -582,16 +705,16 @@ ipcMain.handle('keys:set', (_e, { name, value }) => {
   saveSettings();
   return publicSettings();
 });
-ipcMain.handle('pets:list', () => petsPayload());
-ipcMain.handle('pets:set', (_e, id) => { setPet(String(id)); return petsPayload(); });
-ipcMain.handle('pets:openFolder', () => { fs.mkdirSync(CODEX_PETS, { recursive: true }); return shell.openPath(CODEX_PETS); });
-ipcMain.handle('builder:status', () => builder.status());
-ipcMain.handle('builder:start', async (_e, req) => {
+handleIpc('pets:list', 'panel', () => petsPayload());
+handleIpc('pets:set', 'panel', (_e, id) => { setPet(String(id)); return petsPayload(); });
+handleIpc('pets:openFolder', 'panel', () => { fs.mkdirSync(CODEX_PETS, { recursive: true }); return shell.openPath(CODEX_PETS); });
+handleIpc('builder:status', 'panel', () => builder.status());
+handleIpc('builder:start', 'panel', async (_e, req) => {
   builder.build(req).catch(err => builder.log('Error: ' + err.message));
   return builder.status();
 });
-ipcMain.handle('builder:cancel', () => { builder.cancel(); return builder.status(); });
-ipcMain.handle('builder:pickReference', async () => {
+handleIpc('builder:cancel', 'panel', () => { builder.cancel(); return builder.status(); });
+handleIpc('builder:pickReference', 'panel', async () => {
   dialogOpen = true;
   try {
     const r = await dialog.showOpenDialog(panelWin, { title: 'Pick a reference image', properties: ['openFile'], filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp'] }] });
@@ -600,12 +723,15 @@ ipcMain.handle('builder:pickReference', async () => {
     dialogOpen = false;
   }
 });
-ipcMain.handle('file:open', (_e, p) => (typeof p === 'string' && fs.existsSync(p) ? shell.openPath(p) : null));
-ipcMain.handle('file:url', (_e, p) => (typeof p === 'string' && fs.existsSync(p) ? pathToFileURL(p).href + '?v=' + Date.now() : null));
+handleIpc('file:url', 'panel', (_e, p) => (typeof p === 'string' && fs.existsSync(p) ? pathToFileURL(p).href + '?v=' + Date.now() : null));
 
 function setLoginItem(on) {
   if (IS_MAC && !app.isPackaged) {
-    setMacDevLoginItem(on, { label: APP_ID, execPath: process.execPath, appPath: app.getAppPath(), envPath: process.env.PATH });
+    const ok = setMacDevLoginItem(on, { label: APP_ID, execPath: process.execPath, appPath: app.getAppPath(), envPath: process.env.PATH });
+    if (!ok) {
+      settings.openAtLogin = !on;
+      saveSettings();
+    }
     return;
   }
   app.setLoginItemSettings({ openAtLogin: on, path: process.execPath, args: app.isPackaged ? [] : [app.getAppPath()] });
@@ -628,6 +754,13 @@ function ensureWindowsShortcut() {
   } catch {}
 }
 
+app.on('web-contents-created', (_e, contents) => {
+  contents.on('will-navigate', e => e.preventDefault());
+  contents.on('will-redirect', e => e.preventDefault());
+  contents.on('will-attach-webview', e => e.preventDefault());
+  contents.setWindowOpenHandler(() => ({ action: 'deny' }));
+});
+
 // Opening T3 Pet again (Start Menu, Spotlight) while it runs: bring the pet back and open the panel.
 app.on('second-instance', () => {
   if (!petVisible()) setPetVisible(true, 'app opened again');
@@ -638,6 +771,8 @@ app.on('child-process-gone', (_e, d) => { if (d && d.type === 'GPU') setTimeout(
 app.on('window-all-closed', () => { /* keep running in the tray */ });
 
 app.whenReady().then(() => {
+  session.defaultSession.setPermissionRequestHandler((_wc, _permission, cb) => cb(false));
+  session.defaultSession.setPermissionCheckHandler(() => false);
   if (IS_MAC && app.dock) app.dock.hide();
   fs.mkdirSync(RUNS_DIR, { recursive: true });
   ensureWindowsShortcut();

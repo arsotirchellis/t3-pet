@@ -1,4 +1,6 @@
 // Pet window: plays a Codex pet atlas, shows a speech bubble and a badge, handles drag and click.
+window.addEventListener('dragover', e => e.preventDefault());
+window.addEventListener('drop', e => e.preventDefault());
 const sprite = document.getElementById('sprite');
 const bubble = document.getElementById('bubble');
 const badge = document.getElementById('badge');

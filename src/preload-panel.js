@@ -8,16 +8,8 @@ const on = (channel, fn) => {
 
 contextBridge.exposeInMainWorld('pet', {
   platform: process.platform,
-  // pet window
   config: () => ipcRenderer.invoke('pet:config'),
   onConfig: fn => on('pet:config', fn),
-  layout: () => ipcRenderer.invoke('pet:layout'),
-  onLayout: fn => on('pet:layout', fn),
-  mouse: capture => ipcRenderer.send('pet:mouse', !!capture),
-  drag: (dx, dy) => ipcRenderer.send('pet:drag', { dx, dy }),
-  dragEnd: () => ipcRenderer.send('pet:dragEnd'),
-  click: () => ipcRenderer.send('pet:click'),
-  menu: () => ipcRenderer.send('pet:menu'),
   // tasks
   tasks: () => ipcRenderer.invoke('tasks:get'),
   refresh: () => ipcRenderer.invoke('tasks:refresh'),
@@ -38,6 +30,10 @@ contextBridge.exposeInMainWorld('pet', {
   onPetVisibility: fn => on('pet:visibility', fn),
   settings: () => ipcRenderer.invoke('settings:get'),
   setSettings: patch => ipcRenderer.invoke('settings:set', patch),
+  pickPython: () => ipcRenderer.invoke('settings:pickPython'),
+  resetPython: () => ipcRenderer.invoke('settings:resetPython'),
+  pickT3App: () => ipcRenderer.invoke('settings:pickT3App'),
+  resetT3App: () => ipcRenderer.invoke('settings:resetT3App'),
   setMuted: (kind, key, on) => ipcRenderer.invoke('mute:set', { kind, key, on: !!on }),
   setKey: (name, value) => ipcRenderer.invoke('keys:set', { name, value }),
   pets: () => ipcRenderer.invoke('pets:list'),
@@ -49,6 +45,5 @@ contextBridge.exposeInMainWorld('pet', {
   cancelBuild: () => ipcRenderer.invoke('builder:cancel'),
   pickReference: () => ipcRenderer.invoke('builder:pickReference'),
   onBuilder: fn => on('builder:update', fn),
-  openFile: p => ipcRenderer.invoke('file:open', p),
   fileUrl: p => ipcRenderer.invoke('file:url', p),
 });

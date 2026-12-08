@@ -3,7 +3,7 @@
 // not to `codex exec`, so the pet builder drives Codex this way.
 const { spawn } = require('child_process');
 const readline = require('readline');
-const { killTree } = require('./platform');
+const { killTree, resolveCodexCommand } = require('./platform');
 
 const ALLOWED_SANDBOXES = new Set(['read-only', 'workspace-write', 'danger-full-access']);
 const ALLOWED_ENV_KEYS = [
@@ -46,11 +46,12 @@ class CodexAppServer {
 
   start() {
     this.closed = false;
-    this.child = spawn(this.codexCmd, ['app-server'], {
-      shell: true,
+    const { cmd, args, env: extraEnv } = resolveCodexCommand(this.codexCmd);
+    this.child = spawn(cmd, args, {
+      shell: false,
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: buildMinimalEnv(),
+      env: { ...buildMinimalEnv(), ...(extraEnv || {}) },
     });
     this.child.on('error', e => this.failAll(e));
     this.child.on('close', code => this.failAll(new Error(`codex app-server exited (${code})`)));

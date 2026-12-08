@@ -2,7 +2,7 @@
 <html>
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' file: data:; style-src 'self' 'unsafe-inline'; script-src 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' file: data:; style-src 'self' 'unsafe-inline'; script-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
 <title>T3 Pet</title>
 <link rel="stylesheet" href="panel.css">
 </head>
@@ -134,8 +134,8 @@
         <label class="field"><span>Venice edit model</span><input id="veniceEditModel"></label>
         <label class="field"><span>Venice generate model</span><input id="veniceModel"></label>
         <label class="field"><span>Codex model (blank = automatic)</span><input id="codexModel"></label>
-        <label class="field"><span>Python command</span><input id="pythonCmd"></label>
-        <label class="field"><span>T3 Code app</span><input id="t3App"></label>
+        <div class="field"><span>Python command</span><div class="keyrow"><input id="pythonCmd" readonly><button type="button" class="btn ghost small" id="pickPython">Choose…</button><button type="button" class="btn ghost small" id="resetPython">Reset</button></div></div>
+        <div class="field"><span>T3 Code app</span><div class="keyrow"><input id="t3App" readonly><button type="button" class="btn ghost small" id="pickT3App">Choose…</button><button type="button" class="btn ghost small" id="resetT3App">Reset</button></div></div>
         <label class="field"><span>Check this computer every (ms)</span><input type="number" id="pollMs" min="1500" step="500"></label>
         <label class="field"><span>Check linked machines every (ms)</span><input type="number" id="remotePollMs" min="5000" step="1000"></label>
         <label class="field"><span>Show threads active in the last (hours)</span><input type="number" id="lookbackHours" min="1"></label>
