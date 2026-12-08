@@ -190,13 +190,30 @@ function setMacDevLoginItem(on, { label, execPath, appPath, envPath }) {
 /** Stop a child process and everything it started. */
 function killTree(child) {
   if (!child || !child.pid || child.exitCode !== null || child.signalCode !== null) return;
+  const pid = child.pid;
   try {
     if (IS_WIN) {
       const taskkill = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
-      const killer = spawn(taskkill, ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true });
+      const killer = spawn(taskkill, ['/pid', String(pid), '/T', '/F'], { windowsHide: true });
       killer.on('error', () => {});
     } else {
-      child.kill('SIGTERM');
+      const sendSignal = sig => {
+        try {
+          process.kill(-pid, sig);
+        } catch {
+          try { child.kill(sig); } catch {}
+        }
+      };
+      sendSignal('SIGTERM');
+      const timer = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) {
+          sendSignal('SIGKILL');
+        }
+      }, 2000);
+      if (typeof timer.unref === 'function') timer.unref();
+      if (typeof child.once === 'function') {
+        child.once('exit', () => clearTimeout(timer));
+      }
     }
   } catch {}
 }

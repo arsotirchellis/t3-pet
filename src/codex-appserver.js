@@ -3,7 +3,8 @@
 // not to `codex exec`, so the pet builder drives Codex this way.
 const { spawn } = require('child_process');
 const readline = require('readline');
-const { killTree, resolveCodexCommand } = require('./platform');
+const { StringDecoder } = require('string_decoder');
+const { IS_WIN, killTree, resolveCodexCommand } = require('./platform');
 
 const ALLOWED_SANDBOXES = new Set(['read-only', 'workspace-write', 'danger-full-access']);
 const ALLOWED_ENV_KEYS = [
@@ -49,6 +50,7 @@ class CodexAppServer {
     const { cmd, args, env: extraEnv } = resolveCodexCommand(this.codexCmd);
     this.child = spawn(cmd, args, {
       shell: false,
+      detached: !IS_WIN,
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
       env: { ...buildMinimalEnv(), ...(extraEnv || {}) },
@@ -56,7 +58,13 @@ class CodexAppServer {
     this.child.on('error', e => this.failAll(e));
     this.child.on('close', code => this.failAll(new Error(`codex app-server exited (${code})`)));
     this.child.stdin.on('error', () => {});
-    this.child.stderr.on('data', d => { const s = d.toString().trim(); if (s) this.onLog('[codex] ' + s.slice(0, 400)); });
+    const stderrDecoder = new StringDecoder('utf8');
+    const logStderr = chunk => {
+      const s = chunk.trim();
+      if (s) this.onLog('[codex] ' + s.slice(0, 400));
+    };
+    this.child.stderr.on('data', d => logStderr(stderrDecoder.write(d)));
+    this.child.stderr.on('end', () => logStderr(stderrDecoder.end()));
     this.rl = readline.createInterface({ input: this.child.stdout });
     this.rl.on('line', line => this.onLine(line));
   }
@@ -158,6 +166,11 @@ class CodexAppServer {
   }
 
   waitFor(match, timeoutMs) {
+    if (this.closed) {
+      const p = Promise.reject(new Error('codex app-server is not running'));
+      p.cancel = () => {};
+      return p;
+    }
     let cancel = () => {};
     const promise = new Promise((resolve, reject) => {
       const w = { match, resolve, reject, timer: null };
@@ -278,7 +291,8 @@ class CodexAppServer {
       try { this.child.stdin.end(); } catch {}
       killTree(this.child);
     }
+    this.failAll(new Error('Cancelled.'));
   }
 }
 
-module.exports = { CodexAppServer };
+module.exports = { CodexAppServer, buildMinimalEnv };

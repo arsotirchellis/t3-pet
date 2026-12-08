@@ -5,8 +5,8 @@ const fs = require('fs');
 const path = require('path');
 const { pathToFileURL } = require('url');
 const watcher = require('./watcher');
-const { listPets, ATLAS, CODEX_PETS } = require('./pets');
-const { PetBuilder } = require('./builder');
+const { listPets, hasImageMagic, ATLAS, CODEX_PETS } = require('./pets');
+const { PetBuilder, validateModelId } = require('./builder');
 const { T3Client } = require('./t3client');
 const { TaskSource } = require('./tasks');
 const { IS_WIN, IS_MAC, defaultPython, defaultT3App, openT3App, setMacDevLoginItem } = require('./platform');
@@ -139,8 +139,9 @@ const builder = new PetBuilder({ runsDir: RUNS_DIR, getKey, getSettings: () => s
 builder.on('update', st => send(panelWin, 'builder:update', st));
 builder.on('done', result => {
   send(panelWin, 'pets:list', petsPayload());
-  if (result.ok) toast('Your new pet hatched', `${result.petId} is ready (built with ${result.provider}).`, () => openPanel('pets'));
-  else toast('Pet build failed', result.error, () => openPanel('build'));
+  if (result && result.ok && tray) tray.setContextMenu(trayMenu());
+  if (result && result.ok) toast('Your new pet hatched', `${result.petId} is ready (built with ${result.provider}).`, () => openPanel('pets'));
+  else toast('Pet build failed', (result && result.error) || 'Build failed.', () => openPanel('build'));
 });
 
 function send(win, channel, payload) {
@@ -624,6 +625,9 @@ handleIpc('settings:set', 'panel', (_e, patch) => {
   if (!patch || typeof patch !== 'object') return publicSettings();
   const allowed = ['motion', 'normalizeSize', 'scale', 'pollMs', 'remotePollMs', 'lookbackHours', 'dataSource', 'notify', 'sound', 'autoFallback', 'falModel', 'veniceEditModel', 'veniceModel', 'codexModel', 'openAtLogin', 'muted'];
   for (const k of allowed) if (k in patch) settings[k] = patch[k];
+  for (const k of ['falModel', 'veniceEditModel', 'veniceModel']) {
+    if (k in patch) settings[k] = validateModelId(patch[k], DEFAULTS[k]);
+  }
   if ('muted' in patch) { // keep only lists of short strings
     const list = v => (Array.isArray(v) ? v : []).filter(x => typeof x === 'string' && x.length < 400).slice(0, 500);
     const m = patch.muted || {};
@@ -713,9 +717,52 @@ handleIpc('keys:set', 'panel', (_e, { name, value }) => {
 handleIpc('pets:list', 'panel', () => petsPayload());
 handleIpc('pets:set', 'panel', (_e, id) => { setPet(String(id)); return petsPayload(); });
 handleIpc('pets:openFolder', 'panel', () => { fs.mkdirSync(CODEX_PETS, { recursive: true }); return shell.openPath(CODEX_PETS); });
+const ALLOWED_REF_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp']);
+const ALLOWED_FILE_URL_EXTS = new Set(['.png', '.webp', '.jpg']);
+const MAX_REF_BYTES = 20 * 1024 * 1024;
+const allowedReferencePaths = new Set();
+
+function validateReferenceImage(p) {
+  if (typeof p !== 'string' || !p.trim()) return null;
+  try {
+    const realPath = fs.realpathSync(p);
+    const stat = fs.statSync(realPath);
+    const ext = path.extname(realPath).toLowerCase();
+    if (!stat.isFile() || !ALLOWED_REF_EXTS.has(ext) || stat.size < 1 || stat.size > MAX_REF_BYTES) return null;
+    const header = Buffer.alloc(12);
+    const fd = fs.openSync(realPath, 'r');
+    let bytesRead = 0;
+    try {
+      bytesRead = fs.readSync(fd, header, 0, header.length, 0);
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (!hasImageMagic(header.subarray(0, bytesRead), ext)) return null;
+    return realPath;
+  } catch {
+    return null;
+  }
+}
+
 handleIpc('builder:status', 'panel', () => builder.status());
 handleIpc('builder:start', 'panel', async (_e, req) => {
-  builder.build(req).catch(err => builder.log('Error: ' + err.message));
+  if (builder.state.active) return builder.status();
+  const safeReq = (req && typeof req === 'object' && !Array.isArray(req)) ? { ...req } : null;
+  if (!safeReq) {
+    builder.set({ active: false, step: 'Failed', result: { ok: false, error: 'Invalid build request.' } });
+    return builder.status();
+  }
+  if (safeReq.reference) {
+    const realPath = validateReferenceImage(safeReq.reference);
+    if (!realPath || !allowedReferencePaths.has(realPath)) {
+      builder.set({ active: false, step: 'Failed', result: { ok: false, error: 'Selected reference image is not allowed or invalid.' } });
+      return builder.status();
+    }
+    safeReq.reference = realPath;
+  } else {
+    safeReq.reference = null;
+  }
+  builder.build(safeReq).catch(err => builder.log('Error: ' + err.message));
   return builder.status();
 });
 handleIpc('builder:cancel', 'panel', () => { builder.cancel(); return builder.status(); });
@@ -723,12 +770,36 @@ handleIpc('builder:pickReference', 'panel', async () => {
   dialogOpen = true;
   try {
     const r = await dialog.showOpenDialog(panelWin, { title: 'Pick a reference image', properties: ['openFile'], filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp'] }] });
-    return r.canceled ? null : r.filePaths[0];
+    if (r.canceled || !r.filePaths || !r.filePaths[0]) return null;
+    const realPath = validateReferenceImage(r.filePaths[0]);
+    if (!realPath) return null;
+    allowedReferencePaths.add(realPath);
+    return realPath;
   } finally {
     dialogOpen = false;
   }
 });
-handleIpc('file:url', 'panel', (_e, p) => (typeof p === 'string' && fs.existsSync(p) ? pathToFileURL(p).href + '?v=' + Date.now() : null));
+handleIpc('file:url', 'panel', (_e, p) => {
+  if (typeof p !== 'string' || !p.trim()) return null;
+  const expected = builder.state && builder.state.result && builder.state.result.contactSheet;
+  if (typeof expected !== 'string' || !expected) return null;
+  try {
+    const realRuns = fs.realpathSync(RUNS_DIR);
+    const realExpected = fs.realpathSync(expected);
+    const realRequested = fs.realpathSync(p);
+    if (IS_WIN ? realRequested.toLowerCase() !== realExpected.toLowerCase() : realRequested !== realExpected) {
+      return null;
+    }
+    const rel = path.relative(realRuns, realRequested);
+    if (!rel || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) return null;
+    const stat = fs.statSync(realRequested);
+    const ext = path.extname(realRequested).toLowerCase();
+    if (!stat.isFile() || !ALLOWED_FILE_URL_EXTS.has(ext)) return null;
+    return pathToFileURL(realRequested).href + '?v=' + Date.now();
+  } catch {
+    return null;
+  }
+});
 
 function setLoginItem(on) {
   if (IS_MAC && !app.isPackaged) {
@@ -775,6 +846,7 @@ app.on('second-instance', () => {
 app.on('child-process-gone', (_e, d) => { if (d && d.type === 'GPU') setTimeout(() => recreatePetWindow('GPU process gone: ' + d.reason), 800); });
 let quittingCleanupDone = false;
 app.on('before-quit', e => {
+  builder.cancel();
   if (!quittingCleanupDone && t3.activeSetupSessionId) {
     quittingCleanupDone = true;
     e.preventDefault();
