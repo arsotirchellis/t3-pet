@@ -9,22 +9,206 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
+const { IS_WIN, killTree } = require('./platform');
 
-const IS_WIN = process.platform === 'win32';
 const VERSION = require('../package.json').version;
 const READ_LABEL = 'T3 Pet (read-only)';
 const ACTIONS_LABEL = 'T3 Pet (actions)';
+const SESSION_ID_RE = /^[A-Za-z0-9._:-]{1,200}$/;
+const LOCAL_HOSTS = new Set(['127.0.0.1', '::1', '[::1]', 'localhost']);
+const WIN_SHELL_UNSAFE_RE = /["\r\n\0%&|<>^!]/;
+const MAX_CLI_BYTES = 2 * 1024 * 1024;
+const MAX_HTTP_BYTES = 8 * 1024 * 1024;
 
 function t3Home() {
   return process.env.T3CODE_HOME || path.join(os.homedir(), '.t3');
 }
 
 class McpError extends Error {
-  constructor(message, { status, code } = {}) {
+  constructor(message, { status, code, toolCode } = {}) {
     super(message);
     this.status = status;
     this.code = code;
+    if (toolCode !== undefined) this.toolCode = toolCode;
   }
+}
+
+function validateLocalOrigin(raw) {
+  if (typeof raw !== 'string' || !raw || raw.includes('?') || raw.includes('#')) {
+    throw new McpError('T3 server origin is not a valid local address', { code: 'bad_origin' });
+  }
+  let u;
+  try {
+    u = new URL(raw);
+  } catch {
+    throw new McpError('T3 server origin is not a valid local address', { code: 'bad_origin' });
+  }
+  const valid = (u.protocol === 'http:' || u.protocol === 'https:')
+    && LOCAL_HOSTS.has(u.hostname.toLowerCase())
+    && !u.username
+    && !u.password
+    && u.pathname === '/'
+    && !u.search
+    && !u.hash;
+  if (!valid) {
+    throw new McpError('T3 server origin is not a valid local address', { code: 'bad_origin' });
+  }
+  return u.origin;
+}
+
+function isExpired(cred) {
+  if (!cred || !cred.expiresAt) return false;
+  const ts = Date.parse(cred.expiresAt);
+  return Number.isFinite(ts) && ts <= Date.now();
+}
+
+function parseJsonObject(text) {
+  try {
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseSseJsonRpc(text, expectedId) {
+  let fallbackError = null;
+  const blocks = String(text || '').split(/\r?\n\r?\n/);
+  for (const block of blocks) {
+    const dataLines = [];
+    for (const line of block.split(/\r?\n/)) {
+      if (line.startsWith('data:')) {
+        const rest = line.slice(5);
+        dataLines.push(rest.startsWith(' ') ? rest.slice(1) : rest);
+      }
+    }
+    if (!dataLines.length) continue;
+    const obj = parseJsonObject(dataLines.join('\n'));
+    if (!obj) continue;
+    if (obj.id === expectedId) return obj;
+    if (!fallbackError && obj.error) fallbackError = obj;
+  }
+  return fallbackError;
+}
+
+async function fetchBoundedText(url, opts = {}, { timeoutMs = 30000, maxBytes = MAX_HTTP_BYTES } = {}) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { ...opts, redirect: 'error', signal: ctl.signal });
+    const contentLength = res.headers && typeof res.headers.get === 'function'
+      ? Number(res.headers.get('content-length'))
+      : NaN;
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      ctl.abort();
+      if (res.body && typeof res.body.cancel === 'function') {
+        try { await res.body.cancel(); } catch {}
+      }
+      throw new McpError(`T3 reply exceeded ${maxBytes} bytes`, { status: res.status, code: 'bad_reply' });
+    }
+    let text = '';
+    if (res.body && typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let totalBytes = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+          totalBytes += chunk.byteLength;
+          if (totalBytes > maxBytes) {
+            ctl.abort();
+            try { await reader.cancel(); } catch {}
+            throw new McpError(`T3 reply exceeded ${maxBytes} bytes`, { status: res.status, code: 'bad_reply' });
+          }
+          text += decoder.decode(chunk, { stream: true });
+        }
+        text += decoder.decode();
+      } finally {
+        try { reader.releaseLock(); } catch {}
+      }
+    } else {
+      text = await res.text();
+      if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+        throw new McpError(`T3 reply exceeded ${maxBytes} bytes`, { status: res.status, code: 'bad_reply' });
+      }
+    }
+    return { res, text };
+  } catch (e) {
+    if (e instanceof McpError) throw e;
+    throw new McpError('T3 is not reachable: ' + (e && e.message ? e.message : String(e)), { code: 'unreachable' });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function isExistingFile(p) {
+  try { return fs.statSync(p).isFile(); } catch { return false; }
+}
+
+function findNodeExe(preferDir) {
+  if (preferDir) {
+    const sibling = path.join(preferDir, 'node.exe');
+    if (isExistingFile(sibling)) return { cmd: sibling, env: null };
+  }
+  const pathDirs = String(process.env.PATH || process.env.Path || '')
+    .split(path.delimiter)
+    .map(d => d.trim().replace(/^"(.*)"$/, '$1'))
+    .filter(Boolean);
+  for (const dir of pathDirs) {
+    const candidate = path.join(dir, 'node.exe');
+    if (isExistingFile(candidate)) return { cmd: candidate, env: null };
+  }
+  return {
+    cmd: process.execPath,
+    env: process.versions && process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : null,
+  };
+}
+
+function unwrapWindowsCmd(cmdPath, args) {
+  if (typeof cmdPath !== 'string' || !cmdPath.toLowerCase().endsWith('.cmd')) return null;
+  let body;
+  try { body = fs.readFileSync(cmdPath, 'utf8'); } catch { return null; }
+  const dir = path.dirname(cmdPath);
+
+  const jsMatch = body.match(/"(?:%dp0%|%~dp0)[\\/]?([^"\r\n]+\.(?:[cm]?js))"/i)
+    || body.match(/(?:%dp0%|%~dp0)[\\/]?([^\s"\r\n]+\.(?:[cm]?js))/i);
+  if (jsMatch) {
+    const scriptPath = path.resolve(dir, jsMatch[1]);
+    if (!/[\x00-\x1F\x7F]/.test(scriptPath) && isExistingFile(scriptPath)) {
+      const node = findNodeExe(dir);
+      return {
+        cmd: node.cmd,
+        args: [scriptPath, ...args],
+        ...(node.env ? { env: { ...process.env, ...node.env } } : {}),
+      };
+    }
+  }
+
+  const exeMatch = body.match(/"(?:%dp0%|%~dp0)[\\/]?([^"\r\n]+\.exe)"\s+%\*/i)
+    || body.match(/(?:%dp0%|%~dp0)[\\/]?([^\s"\r\n]+\.exe)\s+%\*/i);
+  if (exeMatch) {
+    const exePath = path.resolve(dir, exeMatch[1]);
+    if (!/[\x00-\x1F\x7F]/.test(exePath) && isExistingFile(exePath)) {
+      return { cmd: exePath, args: [...args] };
+    }
+  }
+
+  return null;
+}
+
+function buildWindowsCmdLine(cmdPath, args) {
+  if (typeof cmdPath !== 'string' || !cmdPath || WIN_SHELL_UNSAFE_RE.test(cmdPath)) {
+    throw new Error('Refusing to invoke unsafe Windows CLI path');
+  }
+  for (const a of args) {
+    if (WIN_SHELL_UNSAFE_RE.test(a)) {
+      throw new Error('Refusing to pass unsafe character to Windows shell');
+    }
+  }
+  const quote = a => (a === '' || /[\s()]/.test(a) ? `"${a}"` : a);
+  return [quote(cmdPath), ...args.map(quote)].join(' ');
 }
 
 /** One MCP (streamable HTTP) session for one bearer token. */
@@ -37,65 +221,81 @@ class McpSession {
     this.ready = null;
   }
 
-  async post(body) {
-    const headers = { Authorization: `Bearer ${this.token}`, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' };
-    if (this.sessionId) headers['Mcp-Session-Id'] = this.sessionId;
-    const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(), 30000);
-    let res;
+  async post(body, { omitSessionId = false } = {}) {
+    let url;
     try {
-      res = await fetch(new URL('/mcp', this.getOrigin()), { method: 'POST', headers, body: JSON.stringify(body), signal: ctl.signal });
+      const origin = validateLocalOrigin(this.getOrigin());
+      url = new URL('/mcp', origin);
     } catch (e) {
-      throw new McpError('T3 is not reachable: ' + e.message, { code: 'unreachable' });
-    } finally {
-      clearTimeout(timer);
+      if (e instanceof McpError) throw e;
+      throw new McpError('T3 is not reachable: ' + (e && e.message ? e.message : String(e)), { code: 'unreachable' });
     }
-    this.sessionId = res.headers.get('mcp-session-id') || this.sessionId;
-    const text = await res.text();
-    if (res.status === 401 || res.status === 403) throw new McpError('T3 refused the credential', { status: res.status, code: 'unauthorized' });
-    if (body.id === undefined) return null;
-    let msg;
-    try {
-      if ((res.headers.get('content-type') || '').includes('text/event-stream')) {
-        const datas = text.split(/\r?\n/).filter(l => l.startsWith('data:')).map(l => l.slice(5).trim());
-        msg = JSON.parse(datas[datas.length - 1]);
-      } else {
-        msg = JSON.parse(text);
-      }
-    } catch {
+    const headers = { Authorization: `Bearer ${this.token}`, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' };
+    if (!omitSessionId && this.sessionId) headers['Mcp-Session-Id'] = this.sessionId;
+    const { res, text } = await fetchBoundedText(url, { method: 'POST', headers, body: JSON.stringify(body) });
+    if (res.status === 401) throw new McpError('T3 refused the credential', { status: 401, code: 'unauthorized' });
+    if (res.status === 403) throw new McpError('T3 refused permission for this request', { status: 403, code: 'forbidden' });
+    const nextSessionId = res.headers && typeof res.headers.get === 'function' ? res.headers.get('mcp-session-id') : null;
+    if (res.ok && nextSessionId) this.sessionId = nextSessionId;
+    if (body.id === undefined) {
+      if (!res.ok) throw new McpError(`Unexpected reply from T3 (${res.status})`, { status: res.status, code: res.status === 404 ? 'session' : 'bad_reply' });
+      return null;
+    }
+    const contentType = ((res.headers && typeof res.headers.get === 'function' && res.headers.get('content-type')) || '').toLowerCase();
+    const msg = contentType.includes('text/event-stream')
+      ? parseSseJsonRpc(text, body.id)
+      : parseJsonObject(text);
+    if (!msg) {
       throw new McpError(`Unexpected reply from T3 (${res.status})`, { status: res.status, code: res.status === 404 ? 'session' : 'bad_reply' });
     }
-    if (msg.error) throw new McpError(msg.error.message || 'MCP error', { status: res.status, code: res.status === 404 ? 'session' : 'rpc' });
+    if (!res.ok && !msg.error) {
+      throw new McpError(`Unexpected reply from T3 (${res.status})`, { status: res.status, code: res.status === 404 ? 'session' : 'bad_reply' });
+    }
+    if (msg.error) {
+      throw new McpError((msg.error && msg.error.message) || 'MCP error', { status: res.status, code: res.status === 404 ? 'session' : 'rpc' });
+    }
     return msg.result;
   }
 
   async init() {
     if (!this.ready) {
       this.ready = (async () => {
-        await this.post({ jsonrpc: '2.0', id: this.nextId++, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't3-pet', version: VERSION } } });
+        await this.post(
+          { jsonrpc: '2.0', id: this.nextId++, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't3-pet', version: VERSION } } },
+          { omitSessionId: true }
+        );
         await this.post({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} });
-      })().catch(e => { this.ready = null; throw e; });
+      })().catch(e => {
+        this.ready = null;
+        this.sessionId = null;
+        throw e;
+      });
     }
     return this.ready;
   }
 
   async callTool(name, args) {
     await this.init();
+    const usedSessionId = this.sessionId;
     let result;
     try {
       result = await this.post({ jsonrpc: '2.0', id: this.nextId++, method: 'tools/call', params: { name, arguments: args } });
     } catch (e) {
       if (e.code === 'session') { // session expired on the server: start a new one once
-        this.sessionId = null;
-        this.ready = null;
+        if (this.sessionId === usedSessionId) {
+          this.sessionId = null;
+          this.ready = null;
+        }
         await this.init();
         result = await this.post({ jsonrpc: '2.0', id: this.nextId++, method: 'tools/call', params: { name, arguments: args } });
       } else throw e;
     }
-    const text = (result && result.content || []).map(c => c.text || '').join('');
+    const text = (result && Array.isArray(result.content) ? result.content : []).map(c => (c && c.text) || '').join('');
     let data;
     try { data = JSON.parse(text); } catch { data = { text }; }
-    if (data && data._tag === 'OrchestratorMcpFailure') throw new McpError(data.message || data.code, { code: data.code });
+    if (data && data._tag === 'OrchestratorMcpFailure') {
+      throw new McpError(data.message || data.code || 'tool error', { code: 'tool', toolCode: data.code });
+    }
     if (result && result.isError) throw new McpError(text.slice(0, 300) || 'tool error', { code: 'tool' });
     return data;
   }
@@ -116,6 +316,9 @@ class T3Client {
     this.sessions = {};
     this.lastIssueAttempt = 0;
     this.lastIssueError = null;
+    this.issuingRead = null;
+    this.enablingActions = null;
+    this.activeSetupSessionId = null;
   }
 
   /** Forget the 60-second wait between token requests (the user clicked "Check again"). */
@@ -128,16 +331,17 @@ class T3Client {
 
   origin() {
     const rt = JSON.parse(fs.readFileSync(path.join(this.userdata, 'server-runtime.json'), 'utf8'));
-    return rt.origin;
+    return validateLocalOrigin(rt && rt.origin);
   }
 
   serverRunning() {
     try {
       const rt = JSON.parse(fs.readFileSync(path.join(this.userdata, 'server-runtime.json'), 'utf8'));
-      if (rt.pid) process.kill(rt.pid, 0);
+      if (!rt || !Number.isInteger(rt.pid) || rt.pid <= 0) return false;
+      process.kill(rt.pid, 0);
       return true;
-    } catch (e) {
-      return e.code === 'EPERM';
+    } catch {
+      return false;
     }
   }
 
@@ -147,60 +351,194 @@ class T3Client {
 
   /** Run the owner CLI (`t3 ...`). Resolves { code, stdout, stderr }. */
   cli(args, timeoutMs = 60000) {
+    if (!Array.isArray(args) || args.some(a => typeof a !== 'string' || /[\0\r\n]/.test(a))) {
+      return Promise.reject(new Error('Invalid CLI arguments'));
+    }
+    let child;
+    try {
+      if (IS_WIN) {
+        const direct = unwrapWindowsCmd(this.cliPath, args);
+        if (direct) {
+          child = spawn(direct.cmd, direct.args, {
+            shell: false,
+            windowsHide: true,
+            stdio: ['ignore', 'pipe', 'pipe'],
+            ...(direct.env ? { env: direct.env } : {}),
+          });
+        } else {
+          const cmdLine = buildWindowsCmdLine(this.cliPath, args);
+          child = spawn(cmdLine, { shell: true, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+        }
+      } else {
+        child = spawn(this.cliPath, args, { shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      }
+    } catch (e) {
+      return Promise.reject(e);
+    }
+
     return new Promise((resolve, reject) => {
-      const quote = a => (IS_WIN && /[\s"&|<>^()]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a);
-      // On Windows the CLI is a .cmd file, which needs a shell; pass one quoted command line.
-      const child = IS_WIN
-        ? spawn([quote(this.cliPath), ...args.map(quote)].join(' '), { shell: true, windowsHide: true })
-        : spawn(this.cliPath, args, { windowsHide: true });
-      let stdout = '';
-      let stderr = '';
-      const timer = setTimeout(() => { child.kill(); reject(new Error('t3 CLI timed out')); }, timeoutMs);
-      child.stdout.on('data', d => { stdout += d; });
-      child.stderr.on('data', d => { stderr += d; });
-      child.on('error', e => { clearTimeout(timer); reject(e); });
-      child.on('close', code => { clearTimeout(timer); resolve({ code, stdout, stderr }); });
+      const outChunks = [];
+      const errChunks = [];
+      let outBytes = 0;
+      let errBytes = 0;
+      let settled = false;
+
+      const killChild = () => {
+        killTree(child);
+        if (!IS_WIN && child.pid && child.exitCode === null && child.signalCode === null) {
+          const forceKill = setTimeout(() => {
+            try {
+              if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+            } catch {}
+          }, 2000);
+          if (typeof forceKill.unref === 'function') forceKill.unref();
+        }
+      };
+
+      const fail = err => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      };
+
+      const timer = setTimeout(() => {
+        killChild();
+        fail(new Error('t3 CLI timed out'));
+      }, timeoutMs);
+
+      child.stdout.on('data', d => {
+        if (settled) return;
+        const buf = Buffer.isBuffer(d) ? d : Buffer.from(d);
+        outBytes += buf.byteLength;
+        if (outBytes > MAX_CLI_BYTES) {
+          killChild();
+          fail(new Error('t3 CLI stdout exceeded size limit'));
+          return;
+        }
+        outChunks.push(buf);
+      });
+
+      child.stderr.on('data', d => {
+        if (settled) return;
+        const buf = Buffer.isBuffer(d) ? d : Buffer.from(d);
+        errBytes += buf.byteLength;
+        if (errBytes > MAX_CLI_BYTES) {
+          killChild();
+          fail(new Error('t3 CLI stderr exceeded size limit'));
+          return;
+        }
+        errChunks.push(buf);
+      });
+
+      child.on('error', e => fail(e));
+      child.on('close', code => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({
+          code,
+          stdout: Buffer.concat(outChunks).toString('utf8'),
+          stderr: Buffer.concat(errChunks).toString('utf8'),
+        });
+      });
     });
   }
 
   async issueSession(args) {
     const r = await this.cli(['auth', 'session', 'issue', ...args, '--json']);
-    if (r.code !== 0) throw new Error('t3 auth session issue failed: ' + (r.stderr || r.stdout).trim().slice(0, 200));
-    const j = JSON.parse(r.stdout);
-    return { token: j.token, sessionId: j.sessionId, expiresAt: j.expiresAt };
+    if (r.code !== 0) {
+      const detail = (r.stderr || '').trim().slice(0, 200);
+      throw new Error(`t3 auth session issue failed: ${detail || `exit ${r.code}`}`);
+    }
+    const j = parseJsonObject(r.stdout);
+    if (!j || typeof j.token !== 'string' || j.token.length === 0) {
+      throw new Error('t3 auth session issue returned an invalid session payload');
+    }
+    return { token: j.token, sessionId: j.sessionId || null, expiresAt: j.expiresAt || null };
   }
 
   async revokeSession(sessionId) {
-    if (!sessionId) return;
-    try { await this.cli(['auth', 'session', 'revoke', sessionId]); } catch {}
+    if (typeof sessionId !== 'string' || !SESSION_ID_RE.test(sessionId)) return false;
+    try {
+      const r = await this.cli(['auth', 'session', 'revoke', sessionId]);
+      return r.code === 0;
+    } catch {
+      return false;
+    }
+  }
+
+  async listActionSessionIds() {
+    const r = await this.cli(['auth', 'session', 'list', '--json']);
+    if (!r || r.code !== 0) return null;
+    let list;
+    try {
+      const j = JSON.parse(r.stdout);
+      list = Array.isArray(j) ? j : (j && Array.isArray(j.sessions) ? j.sessions : null);
+    } catch {
+      return null;
+    }
+    if (!list) return null;
+    const ids = [];
+    for (const s of list) {
+      if (!s || typeof s !== 'object') continue;
+      const label = (s.client && s.client.label) || s.label;
+      if (label === ACTIONS_LABEL) ids.push(s.sessionId);
+    }
+    return ids;
+  }
+
+  cleanup() {
+    const sid = this.activeSetupSessionId;
+    this.activeSetupSessionId = null;
+    if (sid) return this.revokeSession(sid);
+    return Promise.resolve(false);
   }
 
   /** Read-only MCP client session (subject "mcp-client" is what T3's MCP endpoint accepts). */
   async readCredential({ forceNew = false } = {}) {
-    let cred = forceNew ? null : this.loadSecret('read');
-    if (cred && cred.expiresAt && Date.parse(cred.expiresAt) < Date.now() + 3600e3) cred = null;
-    if (cred) return cred;
+    if (!forceNew) {
+      let cred = this.loadSecret('read');
+      if (cred && cred.expiresAt && Number.isFinite(Date.parse(cred.expiresAt)) && Date.parse(cred.expiresAt) < Date.now() + 3600e3) cred = null;
+      if (cred) return cred;
+    }
+    if (this.issuingRead) return this.issuingRead;
     // During the wait, repeat the last real reason (for example "CLI not found"), not a generic one.
     if (Date.now() - this.lastIssueAttempt < 60e3) throw this.lastIssueError || new McpError('Waiting before asking T3 for a new sign-in', { code: 'backoff' });
-    this.lastIssueAttempt = Date.now();
-    this.lastIssueError = null;
-    try {
-      if (!this.cliAvailable()) throw new McpError(`T3's command-line tool was not found at ${this.cliPath}. Restart or update T3 Code so it installs it, then click Check again.`, { code: 'no_cli' });
-      cred = await this.issueSession(['--subject', 'mcp-client', '--scope', 'orchestration:read', '--ttl', '30d', '--label', READ_LABEL]);
-    } catch (e) {
-      this.lastIssueError = e;
-      throw e;
-    }
-    const old = this.loadSecret('read');
-    this.saveSecret('read', cred);
-    if (old && old.sessionId && old.sessionId !== cred.sessionId) this.revokeSession(old.sessionId);
-    this.log('Issued a read-only T3 session for T3 Pet.');
-    return cred;
+    const p = (async () => {
+      this.lastIssueAttempt = Date.now();
+      this.lastIssueError = null;
+      let cred;
+      try {
+        if (!this.cliAvailable()) throw new McpError(`T3's command-line tool was not found at ${this.cliPath}. Restart or update T3 Code so it installs it, then click Check again.`, { code: 'no_cli' });
+        cred = await this.issueSession(['--subject', 'mcp-client', '--scope', 'orchestration:read', '--ttl', '30d', '--label', READ_LABEL]);
+      } catch (e) {
+        this.lastIssueError = e;
+        throw e;
+      }
+      const old = this.loadSecret('read');
+      try {
+        this.saveSecret('read', cred);
+      } catch (e) {
+        this.lastIssueError = e;
+        await this.revokeSession(cred.sessionId);
+        throw e;
+      }
+      if (old && old.sessionId && old.sessionId !== cred.sessionId) this.revokeSession(old.sessionId);
+      this.log('Issued a read-only T3 session for T3 Pet.');
+      return cred;
+    })().finally(() => {
+      if (this.issuingRead === p) this.issuingRead = null;
+    });
+    this.issuingRead = p;
+    return p;
   }
 
   async session(kind) {
     const cred = kind === 'actions' ? this.loadSecret('actions') : await this.readCredential();
-    if (!cred) throw new McpError('Thread actions are not enabled. Turn them on in Settings.', { code: 'actions_off' });
+    if (!cred || (kind === 'actions' && isExpired(cred))) {
+      throw new McpError('Thread actions are not enabled. Turn them on in Settings.', { code: 'actions_off' });
+    }
     const s = this.sessions[kind];
     if (s && s.token === cred.token) return s;
     this.sessions[kind] = new McpSession(() => this.origin(), cred.token);
@@ -210,16 +548,33 @@ class T3Client {
   /** Call an MCP tool. kind 'read' (default) or 'actions'. Retries once with a fresh read token on 401. */
   async call(tool, args = {}, kind = 'read') {
     const s = await this.session(kind);
+    const failedToken = s.token;
     try {
       return await s.callTool(tool, args);
     } catch (e) {
       if (e.code !== 'unauthorized') throw e;
-      delete this.sessions[kind];
+      const cur = this.loadSecret(kind);
       if (kind === 'actions') {
-        this.saveSecret('actions', null);
+        if (this.sessions.actions === s) delete this.sessions.actions;
+        if (cur && cur.token !== failedToken) {
+          return await (await this.session('actions')).callTool(tool, args);
+        }
+        if (!cur || cur.token === failedToken) this.saveSecret('actions', null);
         throw new McpError('T3 no longer accepts the actions sign-in (expired or revoked). Enable actions again in Settings.', { code: 'actions_off' });
       }
-      this.saveSecret('read', null); // rejected: never reuse it
+      if (cur && cur.token !== failedToken) {
+        if (this.sessions.read === s) delete this.sessions.read;
+        try {
+          const r = await (await this.session('read')).callTool(tool, args);
+          this.lastIssueError = null;
+          return r;
+        } catch (e2) {
+          if (e2.code === 'unauthorized') this.lastIssueError = e2;
+          throw e2;
+        }
+      }
+      if (this.sessions.read === s) delete this.sessions.read;
+      if (!cur || cur.token === failedToken) this.saveSecret('read', null); // rejected: never reuse it
       if (!this.lastIssueError) this.lastIssueError = new McpError('T3 refused the pet\u2019s read-only sign-in.', { code: 'unauthorized' });
       await this.readCredential({ forceNew: true });
       try {
@@ -234,54 +589,105 @@ class T3Client {
   }
 
   // ---------- actions sign-in (OAuth, approved by an owner-issued one-time code) ----------
-  async enableActions() {
+  enableActions() {
+    if (this.enablingActions) return this.enablingActions;
+    const p = this._enableActions().finally(() => {
+      if (this.enablingActions === p) this.enablingActions = null;
+    });
+    this.enablingActions = p;
+    return p;
+  }
+
+  async _enableActions() {
     if (!this.cliAvailable()) throw new Error(`T3's command-line tool was not found at ${this.cliPath}.`);
     const origin = this.origin();
+    const priorActionIds = new Set((await this.listActionSessionIds().catch(() => null)) || []);
     // A 5-minute owner session that may mint an approval code. Revoked as soon as we are done.
     const setup = await this.issueSession(['--ttl', '5m', '--label', 'T3 Pet setup']);
+    this.activeSetupSessionId = setup.sessionId;
     try {
-      const pc = await fetch(`${origin}/api/auth/pairing-token`, {
+      const { res: pc, text: pcText } = await fetchBoundedText(new URL('/api/auth/pairing-token', origin), {
         method: 'POST',
         headers: { Authorization: `Bearer ${setup.token}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ access: 'full-access', label: ACTIONS_LABEL }),
-      });
-      const pcj = await pc.json().catch(() => ({}));
-      if (!pc.ok || !pcj.credential) throw new Error(`T3 did not issue an approval code (${pc.status} ${pcj.code || ''})`);
+      }, { timeoutMs: 30000 });
+      const pcj = parseJsonObject(pcText) || {};
+      if (!pc.ok || typeof pcj.credential !== 'string' || !pcj.credential) {
+        throw new Error(`T3 did not issue an approval code (${pc.status} ${pcj.code || ''})`.trim());
+      }
 
       const b64url = b => b.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
       const redirectUri = 'http://127.0.0.1:9/t3-pet-callback'; // never opened: the decision API returns the redirect
-      const reg = await fetch(`${origin}/oauth/mcp/register`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
+      const { res: reg, text: regText } = await fetchBoundedText(new URL('/oauth/mcp/register', origin), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ client_name: ACTIONS_LABEL, redirect_uris: [redirectUri], grant_types: ['authorization_code'], response_types: ['code'], token_endpoint_auth_method: 'none' }),
-      });
-      const client = await reg.json();
-      if (!reg.ok || !client.client_id) throw new Error(`T3 refused the client registration (${reg.status})`);
+      }, { timeoutMs: 30000 });
+      const client = parseJsonObject(regText) || {};
+      if (!reg.ok || typeof client.client_id !== 'string' || !client.client_id) {
+        throw new Error(`T3 refused the client registration (${reg.status})`);
+      }
+
       const verifier = b64url(crypto.randomBytes(32));
       const challenge = b64url(crypto.createHash('sha256').update(verifier).digest());
       const state = b64url(crypto.randomBytes(16));
-      const resource = `${origin}/mcp`;
+      const resource = new URL('/mcp', origin).href;
       const authorization = { response_type: 'code', client_id: client.client_id, redirect_uri: redirectUri, code_challenge: challenge, code_challenge_method: 'S256', state, resource };
-      const dec = await fetch(`${origin}/oauth/mcp/decision`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
+      const { res: dec, text: decText } = await fetchBoundedText(new URL('/oauth/mcp/decision', origin), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ authorization, decision: { _tag: 'pairing-code', access: 'full-access', code: pcj.credential } }),
-      });
-      const decj = await dec.json().catch(() => ({}));
-      if (!dec.ok || !decj.redirectTo) throw new Error(`T3 did not approve the sign-in (${dec.status})`);
-      const back = new URL(decj.redirectTo);
+      }, { timeoutMs: 30000 });
+      const decj = parseJsonObject(decText) || {};
+      if (!dec.ok || typeof decj.redirectTo !== 'string' || !decj.redirectTo) {
+        throw new Error(`T3 did not approve the sign-in (${dec.status})`);
+      }
+      let back;
+      try { back = new URL(decj.redirectTo); } catch {
+        throw new Error('T3 returned an invalid sign-in redirect');
+      }
+      if (back.origin + back.pathname !== redirectUri) throw new Error('Sign-in redirect mismatch');
       if (back.searchParams.get('state') !== state) throw new Error('Sign-in state mismatch');
-      const tok = await fetch(`${origin}/oauth/mcp/token`, {
-        method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({ grant_type: 'authorization_code', code: back.searchParams.get('code'), redirect_uri: redirectUri, client_id: client.client_id, code_verifier: verifier, resource }),
-      });
-      const tj = await tok.json().catch(() => ({}));
-      if (!tok.ok || !tj.access_token) throw new Error(`T3 did not issue the token (${tok.status})`);
-      const cred = { token: tj.access_token, expiresAt: new Date(Date.now() + (tj.expires_in || 0) * 1000).toISOString() };
-      this.saveSecret('actions', cred);
+      const authError = back.searchParams.get('error');
+      if (authError) {
+        const desc = back.searchParams.get('error_description');
+        throw new Error(`T3 refused the sign-in (${authError}${desc ? ': ' + desc : ''})`);
+      }
+      const authCode = back.searchParams.get('code');
+      if (!authCode) throw new Error('T3 did not return an authorization code');
+
+      const { res: tok, text: tokText } = await fetchBoundedText(new URL('/oauth/mcp/token', origin), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ grant_type: 'authorization_code', code: authCode, redirect_uri: redirectUri, client_id: client.client_id, code_verifier: verifier, resource }).toString(),
+      }, { timeoutMs: 30000 });
+      const tj = parseJsonObject(tokText) || {};
+      if (!tok.ok || typeof tj.access_token !== 'string' || !tj.access_token) {
+        throw new Error(`T3 did not issue the token (${tok.status})`);
+      }
+      const expSec = Number(tj.expires_in);
+      const expiresAt = Number.isFinite(expSec) && expSec > 0 ? new Date(Date.now() + expSec * 1000).toISOString() : null;
+      const cred = { token: tj.access_token, expiresAt };
+      try {
+        this.saveSecret('actions', cred);
+      } catch (e) {
+        const currentIds = await this.listActionSessionIds().catch(() => null);
+        if (currentIds) {
+          for (const id of currentIds) {
+            if (!priorActionIds.has(id)) await this.revokeSession(id);
+          }
+        }
+        throw e;
+      }
       delete this.sessions.actions;
+      for (const id of priorActionIds) {
+        await this.revokeSession(id);
+      }
       this.log('Thread actions enabled.');
       return cred;
     } finally {
-      await this.revokeSession(setup.sessionId);
+      if (this.activeSetupSessionId === setup.sessionId) this.activeSetupSessionId = null;
+      if (setup.sessionId) await this.revokeSession(setup.sessionId);
     }
   }
 
@@ -289,15 +695,30 @@ class T3Client {
   async disableActions() {
     this.saveSecret('actions', null);
     delete this.sessions.actions;
-    const r = await this.cli(['auth', 'session', 'list', '--json']).catch(() => null);
-    if (!r || r.code !== 0) return;
-    let list = [];
-    try { const j = JSON.parse(r.stdout); list = Array.isArray(j) ? j : (j.sessions || []); } catch {}
-    for (const s of list) {
-      const label = (s.client && s.client.label) || s.label;
-      if (label === ACTIONS_LABEL) await this.revokeSession(s.sessionId);
+    const warningMsg = `Turned off locally, but T3 Pet could not revoke the sign-in in T3. Please revoke "${ACTIONS_LABEL}" in T3 → Settings → Sharing & access.`;
+    const ids = await this.listActionSessionIds().catch(() => null);
+    if (!ids) return { ok: true, revoked: false, warning: warningMsg };
+    let allRevoked = true;
+    for (const id of ids) {
+      const ok = await this.revokeSession(id);
+      if (!ok) allRevoked = false;
     }
+    return { ok: true, revoked: allRevoked, warning: allRevoked ? null : warningMsg };
   }
 }
 
-module.exports = { T3Client, McpError, READ_LABEL, ACTIONS_LABEL, t3Home };
+module.exports = {
+  T3Client,
+  McpSession,
+  McpError,
+  READ_LABEL,
+  ACTIONS_LABEL,
+  SESSION_ID_RE,
+  t3Home,
+  validateLocalOrigin,
+  fetchBoundedText,
+  parseSseJsonRpc,
+  isExpired,
+  unwrapWindowsCmd,
+  buildWindowsCmdLine,
+};

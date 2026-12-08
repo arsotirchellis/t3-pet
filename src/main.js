@@ -122,12 +122,13 @@ function getKey(name) {
 function publicSettings() {
   const { keys, secrets, ...rest } = settings;
   const actions = loadSecret('actions');
+  const actionsExpired = !!(actions && actions.expiresAt && Number.isFinite(Date.parse(actions.expiresAt)) && Date.parse(actions.expiresAt) <= Date.now());
   return {
     ...rest,
     platform: process.platform,
     keysSet: Object.fromEntries(['fal', 'venice'].map(k => [k, !!(keys && keys[k])])),
     encryptionAvailable: safeStorage.isEncryptionAvailable(),
-    actions: actions ? { enabled: true, expiresAt: actions.expiresAt } : { enabled: false },
+    actions: actions && !actionsExpired ? { enabled: true, expiresAt: actions.expiresAt } : { enabled: false },
   };
 }
 
@@ -610,8 +611,12 @@ handleIpc('actions:enable', 'panel', async () => {
   try { await t3.enableActions(); return { ok: true, settings: publicSettings() }; } catch (e) { return { ok: false, error: e.message }; }
 });
 handleIpc('actions:disable', 'panel', async () => {
-  await t3.disableActions().catch(() => {});
-  return publicSettings();
+  const res = await t3.disableActions().catch(() => ({
+    ok: true,
+    revoked: false,
+    warning: 'Turned off locally, but T3 Pet could not revoke the sign-in in T3. Please revoke "T3 Pet (actions)" in T3 → Settings → Sharing & access.',
+  }));
+  return { ...publicSettings(), revocationWarning: res && res.warning ? res.warning : null };
 });
 
 handleIpc('settings:get', 'panel', () => publicSettings());
@@ -768,6 +773,17 @@ app.on('second-instance', () => {
 });
 // A GPU process crash can leave transparent windows blank: rebuild the pet window when it happens.
 app.on('child-process-gone', (_e, d) => { if (d && d.type === 'GPU') setTimeout(() => recreatePetWindow('GPU process gone: ' + d.reason), 800); });
+let quittingCleanupDone = false;
+app.on('before-quit', e => {
+  if (!quittingCleanupDone && t3.activeSetupSessionId) {
+    quittingCleanupDone = true;
+    e.preventDefault();
+    Promise.race([
+      t3.cleanup().catch(() => {}),
+      new Promise(r => setTimeout(r, 3000)),
+    ]).finally(() => { app.quit(); });
+  }
+});
 app.on('window-all-closed', () => { /* keep running in the tray */ });
 
 app.whenReady().then(() => {

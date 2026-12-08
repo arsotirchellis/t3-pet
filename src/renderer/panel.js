@@ -483,7 +483,7 @@ async function loadSettings() {
   }
   const row = $('#actionsRow');
   row.innerHTML = S.actions.enabled
-    ? `<span class="muted small" style="margin-right:auto;align-self:center">On until ${new Date(S.actions.expiresAt).toLocaleDateString()}</span><button class="btn ghost small" id="actOff">Turn off</button>`
+    ? `<span class="muted small" style="margin-right:auto;align-self:center">${S.actions.expiresAt ? `On until ${esc(new Date(S.actions.expiresAt).toLocaleDateString())}` : 'On'}</span><button class="btn ghost small" id="actOff">Turn off</button>`
     : `<button class="btn primary small" id="actOn">${ico('shield')}Turn on</button>`;
   if ($('#actOn')) $('#actOn').addEventListener('click', async () => {
     $('#actOn').disabled = true;
@@ -491,7 +491,11 @@ async function loadSettings() {
     if (!r.ok && !r.cancelled) say(r.error, 'error');
     loadSettings();
   });
-  if ($('#actOff')) $('#actOff').addEventListener('click', async () => { await window.pet.disableActions(); loadSettings(); });
+  if ($('#actOff')) $('#actOff').addEventListener('click', async () => {
+    const r = await window.pet.disableActions();
+    await loadSettings();
+    if (r && r.revocationWarning) say(r.revocationWarning, 'error');
+  });
   renderConnection();
   renderMuted(true);
 }

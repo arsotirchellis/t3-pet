@@ -17,11 +17,11 @@ const ITEM_DONE = new Set(['completed', 'cancelled', 'canceled', 'failed', 'expi
 function t3ServerAlive() {
   try {
     const rt = JSON.parse(fs.readFileSync(RUNTIME_FILE, 'utf8'));
-    if (!rt.pid) return true;
+    if (!rt || !Number.isInteger(rt.pid) || rt.pid <= 0) return false;
     process.kill(rt.pid, 0);
     return true;
-  } catch (e) {
-    return e.code === 'EPERM'; // process exists but is not ours
+  } catch {
+    return false;
   }
 }
 
