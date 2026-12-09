@@ -4,6 +4,7 @@ window.addEventListener('dragover', e => e.preventDefault());
 window.addEventListener('drop', e => e.preventDefault());
 const sprite = document.getElementById('sprite');
 const bubble = document.getElementById('bubble');
+const bubbleClip = document.getElementById('bubble-clip') || bubble;
 const badge = document.getElementById('badge');
 const BM = window.BubbleModel;
 
@@ -17,7 +18,11 @@ let frame = 0;
 let holding = false;
 let frameTimer = null;
 let hovering = false;
+let hoverEnterTimer = null;
 let hoverLeaveTimer = null;
+let bubbleAnimTimer = null;
+let bubbleEndHandler = null;
+let lastBubbleMode = 'hidden';
 let composing = false;
 let composerDraft = '';
 let composerSelected = '';
@@ -35,7 +40,12 @@ let activeNote = null;      // { text, kind }
 let noteTimer = null;
 let lastWave = Date.now();
 
+const HOVER_ENTER_MS = 110;
 const HOVER_LEAVE_MS = 380;
+const BUBBLE_ANIM_MS = 230;
+const REDUCED_MOTION = typeof window.matchMedia === 'function'
+  ? window.matchMedia('(prefers-reduced-motion: reduce)')
+  : null;
 
 // How each activity looks. "calm" (default): play the row slowly once, then hold its last pose.
 // The atlas row names are the Codex pet contract; the mapping is ours.
@@ -315,13 +325,79 @@ function morph(cur, next) {
 }
 
 let bubbleHtml = '';
+function clearBubbleAnim() {
+  clearTimeout(bubbleAnimTimer);
+  bubbleAnimTimer = null;
+  if (bubbleEndHandler) {
+    bubbleClip.removeEventListener('transitionend', bubbleEndHandler);
+    bubbleEndHandler = null;
+  }
+  bubbleClip.style.height = '';
+  bubble.classList.remove('animating', 'mode-enter');
+}
+
+function animateBubbleHeight(fromHeight, triggerReveal = false) {
+  if (REDUCED_MOTION && REDUCED_MOTION.matches) {
+    clearBubbleAnim();
+    return;
+  }
+  clearTimeout(bubbleAnimTimer);
+  if (bubbleEndHandler) {
+    bubbleClip.removeEventListener('transitionend', bubbleEndHandler);
+    bubbleEndHandler = null;
+  }
+  // Measure target natural height without clamping
+  bubble.classList.remove('animating');
+  bubbleClip.style.height = '';
+  const toHeight = bubbleClip.getBoundingClientRect().height;
+  if (!(fromHeight > 0) || !(toHeight > 0) || Math.abs(toHeight - fromHeight) < 2) {
+    bubble.classList.remove('mode-enter');
+    if (triggerReveal) {
+      void bubble.offsetWidth;
+      bubble.classList.add('mode-enter');
+      bubbleAnimTimer = setTimeout(() => { bubbleAnimTimer = null; bubble.classList.remove('mode-enter'); }, BUBBLE_ANIM_MS);
+    }
+    return;
+  }
+  // FLIP: lock to previous height, force layout, then smoothly ease to target height
+  bubbleClip.style.height = `${Math.round(fromHeight)}px`;
+  void bubbleClip.offsetHeight;
+  bubble.classList.add('animating');
+  if (triggerReveal) {
+    bubble.classList.remove('mode-enter');
+    void bubble.offsetWidth;
+    bubble.classList.add('mode-enter');
+  }
+  bubbleClip.style.height = `${Math.round(toHeight)}px`;
+  const finish = () => {
+    clearTimeout(bubbleAnimTimer);
+    bubbleAnimTimer = null;
+    if (bubbleEndHandler) {
+      bubbleClip.removeEventListener('transitionend', bubbleEndHandler);
+      bubbleEndHandler = null;
+    }
+    bubble.classList.remove('animating', 'mode-enter');
+    bubbleClip.style.height = '';
+  };
+  bubbleEndHandler = e => {
+    if (e.target === bubbleClip && e.propertyName === 'height') finish();
+  };
+  bubbleClip.addEventListener('transitionend', bubbleEndHandler);
+  bubbleAnimTimer = setTimeout(finish, BUBBLE_ANIM_MS + 60);
+}
+
 function syncBubble() {
   if (composing) {
     bubble.classList.remove('pinned', 'hover', 'hidden');
     bubble.classList.add('composing');
+    lastBubbleMode = 'composing';
     positionBubble();
     return;
   }
+  const wasHidden = bubble.classList.contains('hidden');
+  const prevMode = lastBubbleMode;
+  const prevH = !wasHidden ? bubbleClip.getBoundingClientRect().height : 0;
+
   bubble.classList.remove('composing');
   const view = BM.computeBubbleView({
     snapshot,
@@ -333,18 +409,28 @@ function syncBubble() {
   bubble.classList.toggle('pinned', view.mode === 'pinned');
   bubble.classList.toggle('hover', view.mode === 'hover');
   if (!view.visible) {
+    clearBubbleAnim();
+    lastBubbleMode = 'hidden';
     bubble.classList.add('hidden');
     return;
   }
   const html = renderBubbleHtml(view);
+  const changed = html !== bubbleHtml || prevMode !== view.mode;
   if (html !== bubbleHtml) {
     const t = document.createElement('template');
     t.innerHTML = html;
-    morph(bubble, t.content);
+    morph(bubbleClip, t.content);
     bubbleHtml = html;
   }
+  lastBubbleMode = view.mode;
   positionBubble();
   bubble.classList.remove('hidden');
+  if (!wasHidden && changed) {
+    const reveal = prevMode !== view.mode && view.mode === 'hover';
+    animateBubbleHeight(prevH, reveal);
+  } else if (wasHidden) {
+    clearBubbleAnim();
+  }
 }
 
 // ---------- inline quick new-thread composer ----------
@@ -459,7 +545,11 @@ async function submitComposer({ openInT3 = false } = {}) {
 }
 
 async function openComposer() {
+  clearTimeout(hoverEnterTimer);
+  hoverEnterTimer = null;
   clearTimeout(hoverLeaveTimer);
+  const wasHidden = bubble.classList.contains('hidden');
+  const prevH = !wasHidden ? bubbleClip.getBoundingClientRect().height : 0;
   composing = true;
   composerSending = false;
   bubbleHtml = '';
@@ -469,7 +559,8 @@ async function openComposer() {
   const icons = window.ICONS || {};
   bubble.classList.remove('pinned', 'hover', 'hidden');
   bubble.classList.add('composing');
-  bubble.innerHTML = `
+  lastBubbleMode = 'composing';
+  bubbleClip.innerHTML = `
     <div class="head">
       <span class="head-title">New thread</span>
       <button type="button" class="close-btn" id="cmpClose" title="Cancel (Esc)">${icons.close || '×'}</button>
@@ -535,6 +626,8 @@ async function openComposer() {
   });
 
   positionBubble();
+  if (!wasHidden) animateBubbleHeight(prevH, true);
+  else clearBubbleAnim();
   ta.focus();
   ta.setSelectionRange(ta.value.length, ta.value.length);
 
@@ -567,7 +660,7 @@ function applyLayout(l) {
   petwrapEl.style.top = `${l.y}px`;
   positionBubble();
 }
-/** Above the pet if it fits, else below; shifted sideways to stay inside the window; tail points at the pet. */
+/** Above the pet if it fits, else below; anchored to the edge facing the pet so height transitions never jitter the tail. */
 function positionBubble() {
   if (!layout) return;
   const W = window.innerWidth;
@@ -580,13 +673,18 @@ function positionBubble() {
   const prelimBh = bubble.offsetHeight || 120;
   const below = spaceAbove < Math.min(prelimBh, 150) && spaceBelow > spaceAbove;
   const availH = below ? spaceBelow : spaceAbove;
-  bubble.style.setProperty('--rows-max-h', `${Math.max(84, Math.floor(availH - 72))}px`);
-  const bh = bubble.offsetHeight || prelimBh;
-  const top = below ? layout.y + layout.h + gap : Math.max(4, layout.y - gap - bh);
+  bubble.style.setProperty('--rows-max-h', `${Math.max(84, Math.floor(availH - 84))}px`);
+  bubble.style.maxHeight = `${Math.max(120, Math.floor(availH))}px`;
   const left = Math.min(Math.max(cx - bw * 0.78, 4), W - bw - 4);
   const tail = Math.min(Math.max(cx - left, 22), bw - 22);
   bubble.style.left = `${Math.round(left)}px`;
-  bubble.style.top = `${Math.round(top)}px`;
+  if (below) {
+    bubble.style.top = `${Math.round(layout.y + layout.h + gap)}px`;
+    bubble.style.bottom = 'auto';
+  } else {
+    bubble.style.top = 'auto';
+    bubble.style.bottom = `${Math.round(H - (layout.y - gap))}px`;
+  }
   bubble.style.setProperty('--tail-x', `${Math.round(tail)}px`);
   bubble.classList.toggle('below', below);
 }
@@ -646,13 +744,19 @@ function onTasks(p) {
 function onEnterInteractive() {
   clearTimeout(hoverLeaveTimer);
   window.pet.mouse(true);
-  if (composing) return;
-  if (!hovering) {
+  if (composing || hovering) return;
+  clearTimeout(hoverEnterTimer);
+  hoverEnterTimer = setTimeout(() => {
+    hoverEnterTimer = null;
+    if (drag || composing || hovering) return;
+    if (!sprite.matches(':hover') && !bubble.matches(':hover')) return;
     hovering = true;
     syncBubble();
-  }
+  }, HOVER_ENTER_MS);
 }
 function onLeaveInteractive() {
+  clearTimeout(hoverEnterTimer);
+  hoverEnterTimer = null;
   if (drag) return;
   window.pet.mouse(false);
   if (composing) return;
@@ -675,6 +779,8 @@ window.addEventListener('keydown', e => {
   }
 });
 window.addEventListener('blur', () => {
+  clearTimeout(hoverEnterTimer);
+  hoverEnterTimer = null;
   if (drag) return;
   if (composing) {
     if (!composerSending && !composerEnabling) closeComposer({ keepDraft: true });
@@ -689,6 +795,8 @@ window.addEventListener('blur', () => {
 let drag = null;
 sprite.addEventListener('pointerdown', e => {
   if (e.button !== 0) return;
+  clearTimeout(hoverEnterTimer);
+  hoverEnterTimer = null;
   sprite.setPointerCapture(e.pointerId);
   drag = { x: e.screenX, y: e.screenY, sx: e.screenX, sy: e.screenY, moved: false, lastDir: null };
 });
