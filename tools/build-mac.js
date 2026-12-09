@@ -90,14 +90,14 @@ function main() {
     fs.rmSync(outDir, { recursive: true, force: true });
 
     console.log(`\n==> Packing T3 Pet (${arch})...`);
-    run(BUILDER, ['--mac', 'dir', `--${arch}`, '-c.mac.identity=null']);
+    run(BUILDER, ['--mac', 'dir', `--${arch}`, '--publish', 'never', '-c.mac.identity=null']);
 
     console.log(`==> Inside-out ad-hoc signing ${path.relative(ROOT, appPath)}...`);
     adhocSignApp(appPath);
 
     if (!dirOnly) {
       console.log(`==> Creating DMG (${arch})...`);
-      run(BUILDER, ['--mac', 'dmg', `--${arch}`, '--prepackaged', appPath, '-c.mac.identity=null']);
+      run(BUILDER, ['--mac', 'dmg', `--${arch}`, '--publish', 'never', '--prepackaged', appPath, '-c.mac.identity=null']);
     }
   }
 }

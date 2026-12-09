@@ -10,7 +10,7 @@
     "snapshot": "node tools/electron-node.js tools/snapshot.js",
     "test:pipeline": "node tools/pipeline-test.js",
     "icons": "node tools/run-icons.js",
-    "dist:win": "electron-builder --win",
+    "dist:win": "electron-builder --win --publish never",
     "dist:mac": "node tools/build-mac.js"
   },
   "license": "MIT",

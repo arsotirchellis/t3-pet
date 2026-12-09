@@ -63,7 +63,7 @@ jobs:
   build-mac:
     name: Build macOS (arm64 + x64)
     needs: check
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - name: Checkout
         uses: actions/checkout@v7
