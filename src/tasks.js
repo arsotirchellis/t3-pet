@@ -1,7 +1,9 @@
 // Builds the pet's task snapshot from T3's MCP tools: this machine plus every linked environment.
 // Falls back to reading this machine's T3 database when the MCP route is unavailable.
 const crypto = require('crypto');
+const fs = require('fs');
 const os = require('os');
+const path = require('path');
 const watcher = require('./watcher');
 const { isSafeId } = require('./settings-util');
 
@@ -112,13 +114,32 @@ class TaskSource {
     this.recentProjectTs = new Map(); // "<envId>/<projectId>" -> latest thread updatedAt (including settled threads)
   }
 
+  readLocalEnvId() {
+    const dir = (this.client && this.client.userdata) || watcher.T3_DIR;
+    try {
+      const id = fs.readFileSync(path.join(dir, 'environment-id'), 'utf8').trim();
+      if (id) return id;
+    } catch {}
+    return 'local';
+  }
+
   async environments() {
     if (this.envs && Date.now() - this.envsAt < 60e3) return this.envs;
-    const r = await this.client.call('t3_environment_links', {});
-    this.envs = {
-      localId: r.environmentId,
-      links: (r.links || []).map(l => ({ id: l.environmentId, label: l.label || l.environmentId.slice(0, 8), status: l.status, lastError: l.lastError })),
-    };
+    try {
+      const r = await this.client.call('t3_environment_links', {});
+      this.envs = {
+        localId: (r && r.environmentId) || this.readLocalEnvId(),
+        links: (r && r.links || []).map(l => ({ id: l.environmentId, label: l.label || l.environmentId.slice(0, 8), status: l.status, lastError: l.lastError })),
+      };
+    } catch (e) {
+      // When Linked Environments is turned off in T3 Code, t3_environment_links is not registered.
+      // Keep using MCP for local threads instead of falling back to SQLite database mode.
+      const msg = String((e && e.message) || '');
+      const toolAbsent = (e && (e.code === 'tool' || e.code === 'rpc'))
+        && /not found|unknown tool|unsupported|disabled/i.test(msg);
+      if (!toolAbsent) throw e;
+      this.envs = { localId: this.readLocalEnvId(), links: [] };
+    }
     this.envsAt = Date.now();
     return this.envs;
   }

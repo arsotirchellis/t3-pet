@@ -514,7 +514,8 @@ class T3Client {
   async readCredential({ forceNew = false } = {}) {
     if (!forceNew) {
       let cred = this.loadSecret('read');
-      if (cred && cred.expiresAt && Number.isFinite(Date.parse(cred.expiresAt)) && Date.parse(cred.expiresAt) < Date.now() + 3600e3) cred = null;
+      const marginMs = /^[0-9]+(s|m)$/i.test(this.readTtl) ? 30e3 : 3600e3;
+      if (cred && cred.expiresAt && Number.isFinite(Date.parse(cred.expiresAt)) && Date.parse(cred.expiresAt) < Date.now() + marginMs) cred = null;
       if (cred) return cred;
     }
     if (this.issuingRead) return this.issuingRead;

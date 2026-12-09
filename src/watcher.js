@@ -125,13 +125,23 @@ function readSnapshot({ dbPath = DEFAULT_DB, lookbackHours = 72, serverAlive: se
       projects.set(p.project_id, p.title);
     }
 
-    // Latest run per thread.
+    // Effective latest run per thread: an active run always beats a cancelled/finished queued run
+    // with a higher ordinal; otherwise prefer the run that completed/acted most recently.
     const lastRuns = new Map();
     for (const r of db.prepare(`
-      select r.run_id, r.thread_id, r.status, r.requested_at, r.completed_at
-      from orchestration_v2_projection_runs r
-      join (select thread_id, max(ordinal) mo from orchestration_v2_projection_runs group by thread_id) m
-        on r.thread_id = m.thread_id and r.ordinal = m.mo`).all()) {
+      select run_id, thread_id, status, requested_at, completed_at
+      from (
+        select run_id, thread_id, ordinal, status, requested_at, completed_at,
+               row_number() over (
+                 partition by thread_id
+                 order by
+                   case when status in ('preparing','queued','starting','running','waiting') then 0 else 1 end asc,
+                   coalesce(completed_at, requested_at) desc,
+                   ordinal desc
+               ) as rn
+        from orchestration_v2_projection_runs
+      )
+      where rn = 1`).all()) {
       lastRuns.set(r.thread_id, r);
     }
 

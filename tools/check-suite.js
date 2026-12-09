@@ -1002,6 +1002,22 @@ function testWatcher() {
       db.prepare('insert into orchestration_v2_projection_runs values (?,?,?,?,?,?)')
         .run('r-rb', 'stopped-rb', 1, 'rolled_back', iso(-5), iso(-2));
 
+      // Active run (ordinal 13) alongside a cancelled higher-ordinal queued run (ordinal 14) -> MUST stay running
+      db.prepare('insert into orchestration_v2_projection_threads values (?,?,?,?,null,null,?)')
+        .run('cancelled-queue-active', 'p1', 'Cohere Running', iso(-1), JSON.stringify({ lastVisitedAt: iso(-2) }));
+      db.prepare('insert into orchestration_v2_projection_runs values (?,?,?,?,?,?)')
+        .run('r-cqa-13', 'cancelled-queue-active', 13, 'running', iso(-4), null);
+      db.prepare('insert into orchestration_v2_projection_runs values (?,?,?,?,?,?)')
+        .run('r-cqa-14', 'cancelled-queue-active', 14, 'cancelled', iso(-3), iso(-3));
+
+      // Completed run (ordinal 13, finished AFTER visit) alongside an earlier cancelled higher-ordinal run (ordinal 14, BEFORE visit) -> MUST be done
+      db.prepare('insert into orchestration_v2_projection_threads values (?,?,?,?,null,null,?)')
+        .run('cancelled-queue-done', 'p1', 'Cohere Done', iso(-1), JSON.stringify({ lastVisitedAt: iso(-2) }));
+      db.prepare('insert into orchestration_v2_projection_runs values (?,?,?,?,?,?)')
+        .run('r-cqd-13', 'cancelled-queue-done', 13, 'completed', iso(-4), iso(-1));
+      db.prepare('insert into orchestration_v2_projection_runs values (?,?,?,?,?,?)')
+        .run('r-cqd-14', 'cancelled-queue-done', 14, 'cancelled', iso(-3), iso(-3));
+
       const snap = readSnapshot({ dbPath, lookbackHours: 72 });
       assert.strictEqual(snap.ok, true, snap.error);
       const stateOf = id => (snap.threads.find(t => t.id === id) || {}).state;
@@ -1011,6 +1027,8 @@ function testWatcher() {
       assert.strictEqual(stateOf('orphan-req'), 'idle', 'orphaned runtime_request older than completed_at must not trigger waiting');
       assert.strictEqual(stateOf('fresh-req'), 'waiting', 'runtime_request newer than completed_at must trigger waiting');
       assert.strictEqual(stateOf('stopped-rb'), 'stopped', 'rolled_back unseen run maps to stopped');
+      assert.strictEqual(stateOf('cancelled-queue-active'), 'running', 'cancelled higher-ordinal queued run must not hide an active run');
+      assert.strictEqual(stateOf('cancelled-queue-done'), 'done', 'cancelled higher-ordinal queued run completed earlier must not hide a later completed run');
 
       // Scoped readLocalVisits(dbPath, threadIds)
       const emptyVisits = readLocalVisits(dbPath, []);
@@ -1446,6 +1464,48 @@ async function testTasks() {
     assert.strictEqual(fbProjs[0].projectId, 'p-db');
     assert.strictEqual(fbProjs[0].name, 'Offline Repo');
   }
+
+  // 8f. Missing t3_environment_links (Linked Environments off) stays in MCP mode for local threads
+  await withTempDir('t3pet-no-links-', async dir => {
+    fs.writeFileSync(path.join(dir, 'environment-id'), 'env-solo-mac\n');
+    const client = {
+      serverRunning: () => true,
+      userdata: dir,
+      async call(tool) {
+        if (tool === 't3_environment_links') {
+          const err = new Error("Tool 't3_environment_links' not found");
+          err.code = 'tool';
+          throw err;
+        }
+        if (tool === 't3_thread_list') {
+          return {
+            threads: [{
+              threadId: 't-local-1',
+              title: 'Cohere models',
+              projectId: 'p-murmur',
+              status: 'running',
+              latestRunId: 'run-13',
+              updatedAt: nowIso(-1),
+            }],
+          };
+        }
+        if (tool === 't3_project_list') {
+          return { projects: [{ id: 'p-murmur', title: 'murmur', updatedAt: nowIso(-1) }] };
+        }
+        if (tool === 'list_scheduled_tasks') return { tasks: [] };
+        if (tool === 't3_thread_read') return { thread: { pendingRequestCount: 0 }, items: [], recentRuns: [] };
+        throw new Error(`unexpected tool ${tool}`);
+      },
+    };
+    const ts = new TaskSource({ client, getSettings: () => ({ lookbackHours: 72, preciseLocalUnread: false }) });
+    const snap = await ts.snapshot();
+    assert.strictEqual(snap.source, 'mcp', 'missing t3_environment_links must stay in MCP mode rather than falling back to SQLite');
+    assert.strictEqual(snap.environments.length, 1);
+    assert.strictEqual(snap.environments[0].id, 'env-solo-mac');
+    assert.strictEqual(snap.threads.find(t => t.id === 't-local-1').state, 'running');
+    const projs = await ts.listLaunchProjects();
+    assert.strictEqual(projs[0].name, 'murmur');
+  });
 
   console.log('tasks checks passed');
 }
