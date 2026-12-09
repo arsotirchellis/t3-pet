@@ -43,9 +43,13 @@ function walkFiles(dir, out = []) {
 function adhocSignApp(appPath) {
   const frameworksDir = path.join(appPath, 'Contents', 'Frameworks');
 
-  // 1. Sign all nested Mach-O binaries / .dylibs inside Frameworks
+  // 1. Sign all nested Mach-O binaries / .dylibs inside Frameworks, deepest path first
+  // (e.g. Helpers/app_shim_loader and Libraries/*.dylib must be signed before Electron Framework itself).
   if (fs.existsSync(frameworksDir)) {
-    for (const f of walkFiles(frameworksDir)) {
+    const files = walkFiles(frameworksDir).sort(
+      (a, b) => (b.split(path.sep).length - a.split(path.sep).length) || a.localeCompare(b)
+    );
+    for (const f of files) {
       const st = fs.statSync(f);
       const isExec = (st.mode & 0o111) !== 0;
       if ((f.endsWith('.dylib') || isExec) && isMachO(f)) {
