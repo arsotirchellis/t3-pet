@@ -1312,6 +1312,154 @@ async function testTasks() {
   console.log('tasks checks passed');
 }
 
+function testTheme() {
+  const { readT3Theme, watchT3Theme, sanitizeColor, sanitizeFont } = require('../src/theme');
+
+  // 9a. Color & font sanitizers reject CSS injection payloads
+  assert.strictEqual(sanitizeColor('#d97757'), '#d97757');
+  assert.strictEqual(sanitizeColor('rgba(38, 38, 36, 0.96)'), 'rgba(38, 38, 36, 0.96)');
+  assert.strictEqual(sanitizeColor('#fff; background: url(https://evil.test)'), null);
+  assert.strictEqual(sanitizeColor('url(javascript:alert(1))'), null);
+  assert.strictEqual(sanitizeColor('var(--evil)'), null);
+  assert.strictEqual(sanitizeFont('"Anthropic Sans", Inter'), '"Anthropic Sans", Inter');
+  assert.strictEqual(sanitizeFont('Inter; } body { display: none'), null);
+  assert.strictEqual(sanitizeFont('url(evil.woff)'), null);
+
+  withTempDir('theme-', dir => {
+    // 9b. Missing settings falls back cleanly for both dark and light
+    const fbDark = readT3Theme({ t3Dir: path.join(dir, 'absent'), systemDark: true });
+    assert.strictEqual(fbDark.source, 'fallback');
+    assert.strictEqual(fbDark.appearance, 'dark');
+    assert.ok(fbDark.vars['--bubble-bg']);
+    const fbLight = readT3Theme({ t3Dir: path.join(dir, 'absent'), systemDark: false });
+    assert.strictEqual(fbLight.appearance, 'light');
+
+    // 9c. Dual-variant theme (light base + dark variant, like claude.json)
+    const themesDir = path.join(dir, 'themes');
+    fs.mkdirSync(themesDir, { recursive: true });
+    fs.writeFileSync(path.join(themesDir, 'claude.json'), JSON.stringify({
+      name: 'Claude',
+      appearance: 'light',
+      canvas: '#faf9f5',
+      accent: '#c6613f',
+      colors: {
+        canvas: '#faf9f5', surface: '#faf9f5', sidebar: '#f5f4ed',
+        sidebarRowHover: '#edebe2', border: '#e3e1d7', sidebarBorder: '#e8e6dc',
+        text: '#141413', textMuted: '#5e5d59', mutedForeground: '#73726c',
+        accent: '#c6613f', accentForeground: '#ffffff', accentSurface: '#f6e3db',
+        warning: '#b9821b', warningSurface: '#f8edd6',
+        error: '#b53333', errorSurface: '#f9e4e1',
+        update: '#4f7f3a', updateSurface: '#e6eedf',
+      },
+      variants: {
+        dark: {
+          canvas: '#262624', surface: '#262624', surfaceRaised: '#30302e',
+          sidebar: '#1f1e1d', sidebarBorder: '#2c2b29', border: '#3a3936',
+          sidebarRowHover: '#2a2927', sidebarRowActive: '#30302e',
+          text: '#f5f4ef', textMuted: '#c2c0b6', mutedForeground: '#9c9a92',
+          accent: '#d97757', accentForeground: '#ffffff', accentSurface: '#3d2a22',
+          warning: '#d9b062', warningSurface: '#3a3220',
+          error: '#e5807a', errorSurface: '#3d2625',
+          update: '#92b77c', updateSurface: '#2a3324',
+        },
+      },
+      css: 'body { background: red !important; }',
+    }));
+    fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({
+      defaultTheme: 'claude',
+      defaultAppearance: 'dark',
+    }));
+    fs.writeFileSync(path.join(dir, 'client-settings.json'), JSON.stringify({
+      fontFamilySans: 'Inter',
+      fontFamilyCode: 'JetBrains Mono',
+    }));
+
+    const darkClaude = readT3Theme({ t3Dir: dir, systemDark: false });
+    assert.strictEqual(darkClaude.source, 't3');
+    assert.strictEqual(darkClaude.id, 'claude');
+    assert.strictEqual(darkClaude.appearance, 'dark');
+    assert.strictEqual(darkClaude.vars['--bubble-bg-solid'], '#262624');
+    assert.strictEqual(darkClaude.vars['--bubble-fg'], '#f5f4ef');
+    assert.strictEqual(darkClaude.vars['--accent'], '#d97757');
+    assert.strictEqual(darkClaude.vars['--need'], '#d9b062');
+    assert.strictEqual(darkClaude.vars['--done'], '#92b77c');
+    assert.strictEqual(darkClaude.vars['--fail'], '#e5807a');
+    assert.ok(darkClaude.vars['--font-sans'].startsWith('Inter,'));
+    assert.ok(darkClaude.vars['--font-mono'].startsWith('JetBrains Mono,'));
+
+    // Switching defaultAppearance to light picks base light tokens
+    fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({
+      defaultTheme: 'claude',
+      defaultAppearance: 'light',
+    }));
+    const lightClaude = readT3Theme({ t3Dir: dir, systemDark: true });
+    assert.strictEqual(lightClaude.appearance, 'light');
+    assert.strictEqual(lightClaude.vars['--bubble-bg-solid'], '#faf9f5');
+    assert.strictEqual(lightClaude.vars['--bubble-fg'], '#141413');
+    assert.strictEqual(lightClaude.vars['--accent'], '#c6613f');
+    assert.strictEqual(lightClaude.vars['--done'], '#4f7f3a');
+
+    // 9d. Minimal 2-color dark theme derives distinct hover/border and preserves its dark appearance
+    fs.writeFileSync(path.join(themesDir, 'minimal.json'), JSON.stringify({
+      name: 'Minimal',
+      appearance: 'dark',
+      canvas: '#171925',
+      accent: '#a78bfa',
+    }));
+    fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({
+      defaultTheme: 'minimal',
+      defaultAppearance: 'system',
+    }));
+    const minimal = readT3Theme({ t3Dir: dir, systemDark: false });
+    assert.strictEqual(minimal.appearance, 'dark', 'single-variant dark theme must not render light text on dark canvas');
+    assert.strictEqual(minimal.vars['--bubble-bg-solid'], '#171925');
+    assert.strictEqual(minimal.vars['--accent'], '#a78bfa');
+    assert.notStrictEqual(minimal.vars['--hover'], '#171925', 'hover must be distinct from canvas');
+
+    // 9e. Non-green update token (equal to warm accent) does not turn done state orange
+    fs.writeFileSync(path.join(themesDir, 'warm-update.json'), JSON.stringify({
+      name: 'Warm Update',
+      appearance: 'dark',
+      colors: { canvas: '#1f1f1e', accent: '#d97757', update: '#d97757' },
+    }));
+    fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({
+      defaultTheme: 'warm-update',
+      defaultAppearance: 'dark',
+    }));
+    const warmUp = readT3Theme({ t3Dir: dir, systemDark: true });
+    assert.notStrictEqual(warmUp.vars['--done'], '#d97757', 'non-green update equal to accent should fall back to green');
+
+    // 9f. Path traversal theme IDs are rejected
+    fs.writeFileSync(path.join(dir, 'outside.json'), JSON.stringify({ name: 'Evil', canvas: '#ff0000' }));
+    fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({
+      defaultTheme: '../outside',
+      defaultAppearance: 'dark',
+    }));
+    const trav = readT3Theme({ t3Dir: dir, systemDark: true });
+    assert.notStrictEqual(trav.source, 't3', 'path traversal must be blocked');
+    assert.notStrictEqual(trav.vars['--bubble-bg-solid'], '#ff0000');
+
+    // 9g. watchT3Theme detects changes on refresh() and suppresses duplicate emissions
+    fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ defaultTheme: 'claude', defaultAppearance: 'dark' }));
+    const events = [];
+    const tw = watchT3Theme({ t3Dir: dir, getSystemDark: () => true, onChange: t => events.push(t) });
+    try {
+      assert.strictEqual(tw.current().id, 'claude');
+      assert.strictEqual(tw.current().appearance, 'dark');
+      tw.refresh();
+      assert.strictEqual(events.length, 0, 'no duplicate event when theme unchanged');
+      fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ defaultTheme: 'claude', defaultAppearance: 'light' }));
+      tw.refresh();
+      assert.strictEqual(events.length, 1, 'emits once when appearance changes');
+      assert.strictEqual(events[0].appearance, 'light');
+    } finally {
+      tw.close();
+    }
+  });
+
+  console.log('theme checks passed');
+}
+
 async function runAll() {
   testSettingsUtil();
   testPets();
@@ -1321,6 +1469,7 @@ async function runAll() {
   await testCodexAppServer();
   testWatcher();
   await testTasks();
+  testTheme();
   console.log('all extended security & reliability checks passed');
 }
 

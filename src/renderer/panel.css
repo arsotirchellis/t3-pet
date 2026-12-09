@@ -11,14 +11,17 @@
   --muted: #858b9b;
   --accent: #8b7cf6;
   --accent2: #6d8cff;
+  --accent-fg: #ffffff;
   --accent-soft: rgba(139, 124, 246, 0.16);
   --need: #f5a524;
+  --need-fg: #1d1300;
   --need-soft: rgba(245, 165, 36, 0.14);
   --run: #4ea1ff;
   --run-soft: rgba(78, 161, 255, 0.13);
   --done: #34d399;
   --done-soft: rgba(52, 211, 153, 0.13);
   --fail: #f87171;
+  --fail-fg: #ffffff;
   --fail-soft: rgba(248, 113, 113, 0.14);
   --idle: #6b7280;
   --shadow: 0 24px 60px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.35);
@@ -26,11 +29,11 @@
   color-scheme: dark;
 }
 @media (prefers-color-scheme: light) {
-  :root {
+  :root:not([data-appearance]) {
     --bg: #f7f7fa; --bg2: #ffffff; --surface: #ffffff; --surface2: #f1f2f6; --surface3: #e7e9ef;
     --border: rgba(16, 24, 40, 0.08); --border2: rgba(16, 24, 40, 0.14);
     --fg: #151821; --fg2: #3c4252; --muted: #6b7180;
-    --accent: #6d5ce8; --accent2: #4a6cf7; --accent-soft: rgba(109, 92, 232, 0.12);
+    --accent: #6d5ce8; --accent2: #4a6cf7; --accent-fg: #ffffff; --accent-soft: rgba(109, 92, 232, 0.12);
     --need-soft: rgba(245, 165, 36, 0.16); --run-soft: rgba(78, 161, 255, 0.14); --done-soft: rgba(52, 211, 153, 0.16); --fail-soft: rgba(248, 113, 113, 0.14);
     --shadow: 0 24px 60px rgba(20, 24, 40, 0.18), 0 2px 8px rgba(20, 24, 40, 0.10);
     color-scheme: light;
@@ -40,7 +43,7 @@
 [hidden] { display: none !important; }
 html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; }
 body {
-  font: 13px/1.45 "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, "SF Pro Text", Inter, system-ui, sans-serif;
+  font: 13px/1.45 var(--font-sans, "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, "SF Pro Text", Inter, system-ui, sans-serif);
   color: var(--fg); -webkit-font-smoothing: antialiased;
 }
 .shell {
@@ -51,7 +54,7 @@ body {
   box-shadow: var(--shadow); overflow: hidden;
   animation: pop .16s ease-out;
 }
-body.mac .shell { inset: 0; box-shadow: none; background: color-mix(in srgb, var(--bg) 82%, transparent); }
+body.mac .shell { inset: 0; box-shadow: none; background: color-mix(in srgb, var(--bg) 93%, transparent); }
 @keyframes pop { from { opacity: 0; transform: translateY(6px) scale(.985); } to { opacity: 1; transform: none; } }
 
 /* header */
@@ -179,7 +182,7 @@ main::-webkit-scrollbar-thumb { background: var(--surface3); border-radius: 8px;
 .tabs button[aria-selected="true"] { color: var(--fg); background: var(--surface2); }
 .tabs button[aria-selected="true"] .ti { color: var(--accent); }
 .tabs .ti svg { width: 18px; height: 18px; }
-.tabs .badge { position: absolute; top: 3px; right: calc(50% - 22px); min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px; background: var(--need); color: #1d1300; font-size: 10px; display: grid; place-items: center; }
+.tabs .badge { position: absolute; top: 3px; right: calc(50% - 22px); min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px; background: var(--need); color: var(--need-fg, #1d1300); font-size: 10px; display: grid; place-items: center; }
 
 /* shared controls */
 h2 { font-size: 15px; margin: 4px 0; }
@@ -188,7 +191,7 @@ h3 svg { color: var(--accent); }
 .section-head { display: flex; align-items: center; justify-content: space-between; margin: 2px 0 6px; }
 .muted { color: var(--muted); }
 .small { font-size: 12px; }
-code { font: 11.5px ui-monospace, "Cascadia Code", Menlo, Consolas, monospace; background: var(--surface2); padding: 1px 5px; border-radius: 5px; }
+code { font: 11.5px var(--font-mono, ui-monospace, "Cascadia Code", Menlo, Consolas, monospace); background: var(--surface2); padding: 1px 5px; border-radius: 5px; }
 .card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 12px 14px; margin-bottom: 10px; }
 .card.form { padding: 14px; }
 .btn {
@@ -196,7 +199,7 @@ code { font: 11.5px ui-monospace, "Cascadia Code", Menlo, Consolas, monospace; b
   border: 1px solid transparent; font: inherit; font-weight: 600; cursor: pointer;
 }
 .btn.small { padding: 5px 10px; font-size: 12px; }
-.btn.primary { background: linear-gradient(135deg, var(--accent), var(--accent2)); color: #fff; box-shadow: 0 4px 14px rgba(109, 92, 232, .35); }
+.btn.primary { background: linear-gradient(135deg, var(--accent), var(--accent2)); color: var(--accent-fg, #fff); box-shadow: 0 4px 14px color-mix(in srgb, var(--accent) 34%, transparent); }
 .btn.primary:hover { filter: brightness(1.08); }
 .btn.ghost { background: var(--surface2); color: var(--fg); border-color: var(--border); }
 .btn.ghost:hover { background: var(--surface3); }
@@ -237,7 +240,7 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
 .spinner.stop { animation: none; border-color: var(--done); }
 .bar { height: 6px; border-radius: 999px; background: var(--surface3); overflow: hidden; margin: 10px 0 4px; }
 .bar > div { height: 100%; width: 0; background: linear-gradient(90deg, var(--accent), var(--accent2)); transition: width .3s; }
-pre#bLog { max-height: 200px; overflow: auto; font: 11px/1.4 ui-monospace, "Cascadia Code", Menlo, Consolas, monospace; color: var(--muted); white-space: pre-wrap; background: var(--bg); border-radius: 10px; padding: 8px; }
+pre#bLog { max-height: 200px; overflow: auto; font: 11px/1.4 var(--font-mono, ui-monospace, "Cascadia Code", Menlo, Consolas, monospace); color: var(--muted); white-space: pre-wrap; background: var(--bg); border-radius: 10px; padding: 8px; }
 #bResult img { width: 100%; border-radius: 10px; margin-top: 8px; border: 1px solid var(--border); background: repeating-conic-gradient(rgba(128,128,128,.18) 0% 25%, transparent 0% 50%) 0 0/16px 16px; }
 .pet-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-top: 10px; }
 .pet-card {

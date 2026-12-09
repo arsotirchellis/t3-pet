@@ -1,11 +1,12 @@
 // T3 Pet: a desktop companion for T3 Code. Shows a Codex-compatible pet that reacts to T3 threads
 // on this computer and on every linked environment.
-const { app, BrowserWindow, ipcMain, Tray, Menu, Notification, screen, safeStorage, nativeImage, shell, dialog, powerMonitor, session } = require('electron');
+const { app, BrowserWindow, ipcMain, Tray, Menu, Notification, screen, safeStorage, nativeImage, nativeTheme, shell, dialog, powerMonitor, session } = require('electron');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { pathToFileURL } = require('url');
 const watcher = require('./watcher');
+const { readT3Theme, watchT3Theme } = require('./theme');
 const { listPets, hasImageMagic, ATLAS, CODEX_PETS } = require('./pets');
 const { PetBuilder, validateModelId } = require('./builder');
 const { T3Client } = require('./t3client');
@@ -192,6 +193,17 @@ builder.on('done', result => {
 
 function send(win, channel, payload) {
   if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
+}
+
+let themeWatcher = null;
+function currentTheme() {
+  return themeWatcher
+    ? themeWatcher.current()
+    : readT3Theme({ t3Dir: watcher.T3_DIR, systemDark: nativeTheme.shouldUseDarkColors });
+}
+function broadcastTheme(theme) {
+  send(petWin, 'theme:update', theme);
+  send(panelWin, 'theme:update', theme);
 }
 
 // ---------------- pets ----------------
@@ -546,6 +558,7 @@ async function poll() {
   let finished;
   pollPromise = new Promise(r => { finished = r; });
   try {
+    if (themeWatcher) themeWatcher.refresh();
     const next = await tasks.snapshot();
     if (next && next.ok) {
       consecutivePollErrors = 0;
@@ -740,6 +753,7 @@ function onIpc(channel, target, handler) {
 }
 
 handleIpc('pet:config', 'either', () => petConfig());
+handleIpc('theme:get', 'either', () => currentTheme());
 handleIpc('tasks:get', 'either', () => ({ snapshot, mood: watcher.petMood(snapshot) }));
 handleIpc('tasks:refresh', 'panel', async () => {
   await pollNow();
@@ -1054,6 +1068,7 @@ app.on('before-quit', e => {
   app.isQuitting = true;
   if (petRecreateTimer) { clearTimeout(petRecreateTimer); petRecreateTimer = null; }
   if (petUnresponsiveTimer) { clearTimeout(petUnresponsiveTimer); petUnresponsiveTimer = null; }
+  if (themeWatcher) { themeWatcher.close(); themeWatcher = null; }
   builder.cancel();
   const memReadSid = memorySecrets.read && memorySecrets.read.sessionId;
   if (!quittingCleanupDone && (t3.activeSetupSessionId || memReadSid)) {
@@ -1077,6 +1092,12 @@ app.whenReady().then(() => {
   session.defaultSession.setPermissionRequestHandler((_wc, _permission, cb) => cb(false));
   session.defaultSession.setPermissionCheckHandler(() => false);
   if (IS_MAC && app.dock) app.dock.hide();
+  themeWatcher = watchT3Theme({
+    t3Dir: watcher.T3_DIR,
+    getSystemDark: () => nativeTheme.shouldUseDarkColors,
+    onChange: broadcastTheme,
+  });
+  nativeTheme.on('updated', () => { if (themeWatcher) themeWatcher.refresh(); });
   fs.mkdirSync(RUNS_DIR, { recursive: true });
   ensureWindowsShortcut();
   tray = new Tray(trayImage());

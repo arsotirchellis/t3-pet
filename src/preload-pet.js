@@ -10,6 +10,8 @@ contextBridge.exposeInMainWorld('pet', {
   platform: process.platform,
   config: () => ipcRenderer.invoke('pet:config'),
   onConfig: fn => on('pet:config', fn),
+  theme: () => ipcRenderer.invoke('theme:get'),
+  onTheme: fn => on('theme:update', fn),
   layout: () => ipcRenderer.invoke('pet:layout'),
   onLayout: fn => on('pet:layout', fn),
   mouse: capture => ipcRenderer.send('pet:mouse', !!capture),

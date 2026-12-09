@@ -10,6 +10,8 @@ contextBridge.exposeInMainWorld('pet', {
   platform: process.platform,
   config: () => ipcRenderer.invoke('pet:config'),
   onConfig: fn => on('pet:config', fn),
+  theme: () => ipcRenderer.invoke('theme:get'),
+  onTheme: fn => on('theme:update', fn),
   // tasks
   tasks: () => ipcRenderer.invoke('tasks:get'),
   refresh: () => ipcRenderer.invoke('tasks:refresh'),
