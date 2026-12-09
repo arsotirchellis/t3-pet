@@ -1,6 +1,6 @@
 {
   "name": "t3-pet",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "A desktop pet for T3 Code: shows your running and waiting threads on every linked machine, nudges you when a task needs a decision or finishes, and hatches new Codex-compatible pets with GPT image models.",
   "main": "src/main.js",
   "scripts": {
@@ -11,7 +11,7 @@
     "test:pipeline": "node tools/pipeline-test.js",
     "icons": "node tools/run-icons.js",
     "dist:win": "electron-builder --win",
-    "dist:mac": "electron-builder --mac"
+    "dist:mac": "node tools/build-mac.js"
   },
   "license": "MIT",
   "devDependencies": {
@@ -23,13 +23,13 @@
   },
   "private": true,
   "author": "WinarG14",
-  "homepage": "https://github.com/WinarG14/t3-pet#readme",
+  "homepage": "https://github.com/arsotirchellis/t3-pet#readme",
   "repository": {
     "type": "git",
-    "url": "https://github.com/WinarG14/t3-pet.git"
+    "url": "https://github.com/arsotirchellis/t3-pet.git"
   },
   "bugs": {
-    "url": "https://github.com/WinarG14/t3-pet/issues"
+    "url": "https://github.com/arsotirchellis/t3-pet/issues"
   },
   "keywords": [
     "t3code",
@@ -106,8 +106,8 @@
       ],
       "icon": "assets/icon-1024.png",
       "category": "public.app-category.developer-tools",
-      "identity": "-",
-      "hardenedRuntime": true,
+      "identity": null,
+      "hardenedRuntime": false,
       "entitlements": "build/entitlements.mac.plist",
       "entitlementsInherit": "build/entitlements.mac.plist",
       "extendInfo": {

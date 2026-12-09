@@ -1,0 +1,230 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.4.0); defaults to v<package.json version>'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    name: Verify & resolve version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: JS syntax check
+        shell: bash
+        run: |
+          for f in src/*.js src/renderer/*.js tools/*.js; do
+            node --check "$f"
+          done
+
+      - name: Run self-checks
+        run: node tools/check.js
+
+      - name: Resolve and validate release version
+        id: meta
+        shell: bash
+        run: |
+          PKG_VER="$(node -p "require('./package.json').version")"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+            if [ -z "$TAG" ]; then
+              TAG="v${PKG_VER}"
+            fi
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          if [ "$TAG" != "v${PKG_VER}" ]; then
+            echo "Error: release tag ($TAG) does not match package.json version (v${PKG_VER})." >&2
+            exit 1
+          fi
+          echo "version=${PKG_VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+  build-mac:
+    name: Build macOS (arm64 + x64)
+    needs: check
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build and ad-hoc sign macOS DMGs
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: npm run dist:mac
+
+      - name: Verify macOS artifacts
+        shell: bash
+        run: |
+          VER="${{ needs.check.outputs.version }}"
+          ls -lh "dist/T3-Pet-${VER}-arm64.dmg" "dist/T3-Pet-${VER}-x64.dmg"
+
+      - name: Upload macOS installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: installers-mac
+          path: |
+            dist/T3-Pet-*-arm64.dmg
+            dist/T3-Pet-*-x64.dmg
+          if-no-files-found: error
+
+  build-win:
+    name: Build Windows (x64)
+    needs: check
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build Windows installer
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: npm run dist:win
+
+      - name: Verify Windows artifact
+        shell: bash
+        run: |
+          VER="${{ needs.check.outputs.version }}"
+          ls -lh "dist/T3-Pet-Setup-${VER}.exe"
+
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: installers-win
+          path: dist/T3-Pet-Setup-*.exe
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [check, build-mac, build-win]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Download installers
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Compose release notes & checksums
+        shell: bash
+        env:
+          VER: ${{ needs.check.outputs.version }}
+          TAG: ${{ needs.check.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          ARM_DMG="T3-Pet-${VER}-arm64.dmg"
+          X64_DMG="T3-Pet-${VER}-x64.dmg"
+          WIN_EXE="T3-Pet-Setup-${VER}.exe"
+
+          for f in "$ARM_DMG" "$X64_DMG" "$WIN_EXE"; do
+            if [ ! -f "release-assets/$f" ]; then
+              echo "Missing expected asset: release-assets/$f" >&2
+              exit 1
+            fi
+          done
+
+          NOTES_FILE="release-notes.md"
+          if [ -f ".github/release-notes/${TAG}.md" ]; then
+            cat ".github/release-notes/${TAG}.md" > "$NOTES_FILE"
+          else
+            {
+              echo "Unofficial community fork of [WinarG14/t3-pet](https://github.com/WinarG14/t3-pet); not made by or affiliated with the T3 Code team."
+              echo ""
+              echo "## What's new"
+              echo ""
+              PREV_TAG="$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)"
+              if [ -n "$PREV_TAG" ]; then
+                git log --pretty=format:"- %s" "${PREV_TAG}..HEAD"
+              else
+                git log -n 10 --pretty=format:"- %s"
+              fi
+              echo ""
+            } > "$NOTES_FILE"
+          fi
+
+          {
+            echo ""
+            echo "## Install"
+            echo ""
+            echo "Requires [T3 Code](https://github.com/pingdotgg/t3code) installed and opened once."
+            echo ""
+            echo "- **Windows:** download \`${WIN_EXE}\` and run it (per-user, no admin rights). The installer is not code-signed yet, so SmartScreen may say *Windows protected your PC*: choose **More info → Run anyway**."
+            echo "- **macOS:** download \`${ARM_DMG}\` (Apple silicon) or \`${X64_DMG}\` (Intel), open it and drag **T3 Pet** to Applications. The app is ad-hoc signed but not notarized, so on first launch open **System Settings → Privacy & Security → Open Anyway** (on macOS before Sequoia 15, **right-click → Open** also works). After updating from a previous build, macOS may ask once for access to *T3 Pet Safe Storage*: enter your login password and choose **Always Allow**."
+            echo ""
+            echo "Full details are in the [README](https://github.com/${REPO}#readme)."
+            echo ""
+            echo "## Checksums (SHA-256)"
+            echo ""
+            echo "| File | SHA-256 |"
+            echo "| --- | --- |"
+            for f in "$ARM_DMG" "$X64_DMG" "$WIN_EXE"; do
+              HASH="$(sha256sum "release-assets/$f" | awk '{print $1}')"
+              echo "| \`$f\` | \`$HASH\` |"
+            done
+          } >> "$NOTES_FILE"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VER: ${{ needs.check.outputs.version }}
+          TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          set -euo pipefail
+          FILES=(
+            "release-assets/T3-Pet-${VER}-arm64.dmg"
+            "release-assets/T3-Pet-${VER}-x64.dmg"
+            "release-assets/T3-Pet-Setup-${VER}.exe"
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "T3 Pet ${VER}" --notes-file release-notes.md
+            gh release upload "$TAG" "${FILES[@]}" --clobber
+          else
+            gh release create "$TAG" "${FILES[@]}" \
+              --target "${GITHUB_SHA}" \
+              --title "T3 Pet ${VER}" \
+              --notes-file release-notes.md
+          fi

@@ -8,18 +8,14 @@
 
 ## What it does
 
-- **Live task view.** Running, waiting, failed and finished threads from this computer and from every
-  environment you linked in T3 (for example your laptop and a desktop), grouped and labelled by machine.
-- **Nudges, not noise.** A badge and a system notification when a thread needs your approval or answer,
-  finishes with a question for you, fails, or completes. Nothing for what was already true at start-up.
-- **One click to the thread.** Click a task in the bubble, the panel or a notification and T3 opens that
-  exact thread (`t3code://threads/<environment>/<thread>`), on whichever machine it runs.
-- **Settle, mark unread, snooze** from the panel (optional, see [Thread actions](#thread-actions)).
-- **A pet with moods.** Calm idle when all is quiet, a focused pose while agents work, an asking pose
-  when something needs you, a sad pose on failure, a hop when a task finishes. Drag it anywhere.
-- **Hatch your own pet** from a description or a reference image with GPT image models
-  (through Codex, or FAL / Venice as fallbacks). Pets use the standard **Codex pet** format, so every
-  Codex pet works too.
+- **Always-on live status + hover expansion.** Active, approval-needed, and blocked threads stay visible above your pet (capped cleanly at 5 rows), and hovering expands full details, quick actions, and finished threads.
+- **Start a new thread from your pet.** Hover the pet and click **+ New** (or pick **New thread…** from the menu bar) to launch a new T3 Code thread inline, defaulting to your most recently used project.
+- **Live T3 Code theme sync.** Automatically mirrors your active T3 Code theme, light/dark appearance, accent colors, and fonts in real time.
+- **Live task view across linked machines.** Running, waiting, failed and finished threads from this computer and from every environment you linked in T3 (for example your laptop and a desktop), grouped and labelled by machine.
+- **Nudges, not noise.** A badge and a system notification when a thread needs your approval or answer, finishes with a question for you, fails, or completes. Nothing for what was already true at start-up.
+- **One click to the thread.** Click a task in the bubble, the panel or a notification and T3 opens that exact thread (`t3code://threads/<environment>/<thread>`), on whichever machine it runs.
+- **Settle, mark unread, snooze** from the bubble or panel (optional, see [Thread actions](#thread-actions)).
+- **Scout & custom Codex pets.** Ships with **Scout** (a Star Wars-inspired explorer droid) as the default pet, with calm idle, working, asking, failed, and happy poses — or hatch your own pet from a description or reference image (every Codex pet works too).
 
 ## Install
 
@@ -27,7 +23,7 @@ Requirement: [T3 Code](https://github.com/pingdotgg/t3code) installed and opened
 
 ### Installer (recommended)
 
-Download the latest file from [Releases](https://github.com/WinarG14/t3-pet/releases):
+Download the latest file from [Releases](https://github.com/arsotirchellis/t3-pet/releases):
 
 - **Windows:** `T3-Pet-Setup-<version>.exe`. Run it; it installs for your user only (no admin rights),
   adds Start Menu and desktop shortcuts, and starts T3 Pet. The builds are not code-signed yet, so Windows
@@ -45,7 +41,7 @@ Download the latest file from [Releases](https://github.com/WinarG14/t3-pet/rele
 Needs [Node.js](https://nodejs.org) 22.12 or newer.
 
 ```bash
-git clone https://github.com/WinarG14/t3-pet.git
+git clone https://github.com/arsotirchellis/t3-pet.git
 cd t3-pet
 npm ci
 npm start
@@ -145,9 +141,9 @@ asked to confirm in an OS confirmation dialog first). T3 Pet then:
 
 The sign-in lasts 30 days and appears in T3 → Settings → Sharing & access. A full-access token can also
 start threads and run commands, so it never leaves the app's main process, is stored encrypted, and the
-pet only allows the fixed `t3_thread_organize` actions (`settle`, `unsettle`, `mark unread`, `snooze`,
-`pin`/`unpin`) plus local `hide/dismiss` (which hides a thread from the pet until its run changes
-without writing to T3). *Turn off* revokes it.
+pet only exposes `t3_thread_launch` (starting a new thread from the pet composer) and the fixed
+`t3_thread_organize` actions (`settle`, `unsettle`, `mark unread`, `snooze`, `pin`/`unpin`), plus local
+`hide/dismiss` (which hides a thread from the pet until its run changes without writing to T3). *Turn off* revokes it.
 
 ## Pets
 
@@ -236,7 +232,7 @@ tools/                 checks, probes, icon generator
 
 ## Credits
 
-- The Scout Buddy app icon, menu bar silhouette, and default pet **Scout** were designed for this fork (`arsotirchellis/t3-pet`).
+- Based on [WinarG14/t3-pet](https://github.com/WinarG14/t3-pet). The Scout app icon, menu bar silhouette, default pet **Scout**, live T3 theme sync, always-on status bubble, and inline new-thread composer were built for this fork (`arsotirchellis/t3-pet`).
 
 - [T3 Code](https://github.com/pingdotgg/t3code) by T3 Tools.
 - The Codex pet format and the `hatch-pet` skill come from OpenAI Codex.
