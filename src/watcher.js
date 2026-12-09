@@ -106,7 +106,7 @@ function isChildThread(id, payload) {
  * Each thread: { id, title, project, state, detail, steps, updatedAt, runId, status, runStatus, completedAt }
  * state: waiting | needs-reply | failed | running | stale | done | stopped | idle
  */
-function readSnapshot({ dbPath = DEFAULT_DB, lookbackHours = 72 } = {}) {
+function readSnapshot({ dbPath = DEFAULT_DB, lookbackHours = 72, serverAlive: serverAliveOverride } = {}) {
   const resolvedDb = dbPath || DEFAULT_DB;
   let db;
   try {
@@ -118,7 +118,7 @@ function readSnapshot({ dbPath = DEFAULT_DB, lookbackHours = 72 } = {}) {
   try {
     const now = Date.now();
     const sinceTs = now - lookbackHours * 3600e3;
-    const serverAlive = t3ServerAlive();
+    const serverAlive = typeof serverAliveOverride === 'boolean' ? serverAliveOverride : t3ServerAlive();
 
     const projects = new Map();
     for (const p of db.prepare('select project_id, title from projection_projects where deleted_at is null').all()) {

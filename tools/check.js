@@ -39,7 +39,7 @@ create table orchestration_v2_projection_messages (message_id text primary key, 
   thread('thread:subagent:x', 'Child', { lineage: { parentThreadId: 'A' } }); run('thread:subagent:x', 1, 'running', null);
   thread('E', 'Git status');               run('E', 1, 'completed', iso(-5)); msg('E', 'mE', 'Changed files: audit/, ?? new.txt. All committed.', iso(-5));
 
-  const s1 = w.readSnapshot({ dbPath });
+  const s1 = w.readSnapshot({ dbPath, serverAlive: true });
   assert.ok(s1.ok, s1.error);
   const st = id => (s1.threads.find(t => t.id === id) || {}).state;
   assert.strictEqual(st('A'), 'running');
@@ -50,11 +50,14 @@ create table orchestration_v2_projection_messages (message_id text primary key, 
   assert.strictEqual(w.diffSnapshots(null, s1).length, 0, 'no notifications for the first snapshot');
   assert.strictEqual(w.petMood(s1).anim, 'waiting');
 
+  const s1Offline = w.readSnapshot({ dbPath, serverAlive: false });
+  assert.strictEqual((s1Offline.threads.find(t => t.id === 'A') || {}).state, 'stale', 'running run becomes stale when T3 server is not alive');
+
   // Transitions: A finishes, D asks for approval.
   run('A', 1, 'completed', iso(0));
   msg('A', 'mA', 'Feature built and tests pass.', iso(0));
   db.prepare('insert into orchestration_v2_projection_runtime_requests values (?,?,?,?,?,null,?)').run('r1', 'D', 'command', 'pending', iso(0), JSON.stringify({ prompt: 'Allow npm publish?' }));
-  const s2 = w.readSnapshot({ dbPath });
+  const s2 = w.readSnapshot({ dbPath, serverAlive: true });
   const ev = w.diffSnapshots(s1, s2).map(e => e.kind + ':' + e.thread.id).sort();
   assert.deepStrictEqual(ev, ['done:A', 'waiting:D']);
   assert.strictEqual(s2.threads.find(t => t.id === 'D').detail, 'Allow npm publish?');
@@ -62,13 +65,13 @@ create table orchestration_v2_projection_messages (message_id text primary key, 
   // A pending approval as a turn item also counts; resolving it clears the waiting state.
   db.prepare('update orchestration_v2_projection_runtime_requests set status=?, resolved_at=? where runtime_request_id=?').run('resolved', iso(1), 'r1');
   db.prepare('insert into orchestration_v2_projection_turn_items values (?,?,?,?,?,?)').run('ti1', 'A', 'approval_request', 'running', iso(1), JSON.stringify({ prompt: 'Approve file write' }));
-  const s3 = w.readSnapshot({ dbPath });
+  const s3 = w.readSnapshot({ dbPath, serverAlive: true });
   assert.strictEqual(s3.threads.find(t => t.id === 'A').state, 'waiting');
   assert.strictEqual(s3.threads.find(t => t.id === 'D').state, 'running');
 
   // Visiting a finished thread marks it seen.
   db.prepare('update orchestration_v2_projection_threads set payload_json=? where thread_id=?').run(JSON.stringify({ lineage: {}, lastVisitedAt: iso(0) }), 'B');
-  const s4 = w.readSnapshot({ dbPath });
+  const s4 = w.readSnapshot({ dbPath, serverAlive: true });
   assert.strictEqual(s4.threads.find(t => t.id === 'B').state, 'idle');
 } finally {
   try { if (db) db.close(); } catch {}
