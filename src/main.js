@@ -826,11 +826,18 @@ handleIpc('thread:action', 'either', async (_e, req) => {
     return { ok: false, error: e.message, needsActions: e.code === 'actions_off' };
   }
 });
+let lastLaunchAt = 0;
 handleIpc('thread:projects', 'either', async () => {
   const projects = await tasks.listLaunchProjects().catch(() => []);
+  const mostRecent = projects[0] || null;
+  const saved = settings.lastLaunchProject || '';
+  const savedValid = saved === 'scratch' || projects.some(p => p.key === saved);
+  const useSaved = savedValid && (!mostRecent || lastLaunchAt > (mostRecent.recentTs || 0) || !(mostRecent.recentTs > 0));
+  const defaultProject = useSaved ? saved : (mostRecent ? mostRecent.key : 'scratch');
   return {
     projects,
-    lastProject: settings.lastLaunchProject || '',
+    defaultProject,
+    lastProject: saved,
     actionsEnabled: hasValidActions(),
   };
 });
@@ -844,6 +851,7 @@ handleIpc('thread:launch', 'either', async (_e, req) => {
   try {
     const res = await tasks.launchThread({ projectId, envId, scratch, prompt });
     settings.lastLaunchProject = scratch ? 'scratch' : (envId ? `${envId}/${projectId}` : projectId);
+    lastLaunchAt = Date.now();
     saveSettings();
     requestPoll();
     if (openInT3 && res.threadId) {

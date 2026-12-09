@@ -109,6 +109,7 @@ class TaskSource {
     this.remoteGen = 0;               // bumped on act() and refreshRemotes() to discard stale in-flight polls
     this.schedules = new Map();       // envKey -> { at, retryAfter, valid, tasks } (T3 scheduled tasks, for muting)
     this.scheduleOf = new Map();      // thread key -> { scheduleKey, scheduleTitle }: last match, for offline use
+    this.recentProjectTs = new Map(); // "<envId>/<projectId>" -> latest thread updatedAt (including settled threads)
   }
 
   async environments() {
@@ -197,7 +198,7 @@ class TaskSource {
             envLabel: env.label,
             isLocal: !!env.isLocal,
             name: p.title,
-            recentTs: Math.max(recentByProject.get(key) || 0, watcher.parseTs(p.updatedAt)),
+            recentTs: Math.max(this.recentProjectTs.get(key) || 0, recentByProject.get(key) || 0, watcher.parseTs(p.updatedAt)),
           });
         }
       }
@@ -358,6 +359,10 @@ class TaskSource {
     for (const k of [...this.projects.keys()]) if (k !== 'local' && !envIds.has(k)) this.projects.delete(k);
     for (const k of [...this.schedules.keys()]) if (k !== 'local' && !envIds.has(k)) this.schedules.delete(k);
     for (const id of [...this.firstSeen.keys()]) if (!envIds.has(id)) this.firstSeen.delete(id);
+    for (const k of [...this.recentProjectTs.keys()]) {
+      const slash = k.indexOf('/');
+      if (slash > 0 && !envIds.has(k.slice(0, slash))) this.recentProjectTs.delete(k);
+    }
     for (const k of [...this.provisionalKeys]) if (!candidateKeys.has(k)) this.provisionalKeys.delete(k);
 
     if (this.reads.size > 200) {
@@ -527,6 +532,11 @@ class TaskSource {
         const t = this.normalize(raw, env);
         t.stale = !!stale;
         if (t.child || t.snoozed) continue;
+        if (t.projectId) {
+          const pk = `${env.id}/${t.projectId}`;
+          const ts = watcher.parseTs(t.updatedAt);
+          if (ts > (this.recentProjectTs.get(pk) || 0)) this.recentProjectTs.set(pk, ts);
+        }
         const active = ACTIVE.has(t.status) || t.status === 'waiting';
         if (t.settled && !active) continue;
         if (!active && watcher.parseTs(t.updatedAt) < since) continue;

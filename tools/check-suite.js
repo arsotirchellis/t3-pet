@@ -1371,6 +1371,12 @@ async function testTasks() {
     assert.strictEqual(projs[0].isLocal, false);
     assert.strictEqual(projs[1].isLocal, true);
 
+    // Recent thread activity (even from a settled thread recorded in recentProjectTs) ranks that project first
+    ts.recentProjectTs.set('env-local/mcp:loc-old', Date.now() + 60_000);
+    const reordered = await ts.listLaunchProjects();
+    assert.strictEqual(reordered[0].key, 'env-local/mcp:loc-old', 'most recently used project must rank first');
+    ts.recentProjectTs.clear();
+
     // Local launch with prompt
     calls.length = 0;
     const locRes = await ts.launchThread({

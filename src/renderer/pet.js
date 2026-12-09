@@ -21,6 +21,8 @@ let hoverLeaveTimer = null;
 let composing = false;
 let composerDraft = '';
 let composerSelected = '';
+let composerUserPicked = false;
+let composerProjectsLoaded = false;
 let composerProjects = [];
 let composerActionsEnabled = true;
 let composerSending = false;
@@ -346,18 +348,23 @@ function syncBubble() {
 }
 
 // ---------- inline quick new-thread composer ----------
-function populateComposerProjects() {
+function populateComposerProjects(preferredKey = '') {
   const sel = document.getElementById('cmpProj');
   if (!sel) return;
+  if (!composerProjectsLoaded && !composerProjects.length) {
+    sel.innerHTML = '<option value="" disabled selected>Loading projects…</option>';
+    return;
+  }
   const multiEnv = new Set(composerProjects.map(p => p.envId)).size > 1;
-  const curVal = sel.value || composerSelected;
   const opts = composerProjects.map(p => {
     const label = multiEnv && !p.isLocal ? `${p.name} (${p.envLabel})` : p.name;
     return `<option value="${esc(p.key)}">${esc(label)}</option>`;
   });
   opts.push('<option value="scratch">Scratch (new folder)</option>');
   sel.innerHTML = opts.join('');
-  if (curVal && [...sel.options].some(o => o.value === curVal)) sel.value = curVal;
+  const hasOption = v => !!v && [...sel.options].some(o => o.value === v);
+  if (composerUserPicked && hasOption(composerSelected)) sel.value = composerSelected;
+  else if (hasOption(preferredKey)) sel.value = preferredKey;
   else if (composerProjects.length) sel.value = composerProjects[0].key;
   else sel.value = 'scratch';
   composerSelected = sel.value;
@@ -381,7 +388,8 @@ function closeComposer({ keepDraft = true } = {}) {
   const ta = document.getElementById('cmpPrompt');
   if (ta) composerDraft = keepDraft ? ta.value : '';
   const sel = document.getElementById('cmpProj');
-  if (sel && sel.value) composerSelected = sel.value;
+  if (composerUserPicked && sel && sel.value) composerSelected = sel.value;
+  else if (!keepDraft) { composerSelected = ''; composerUserPicked = false; }
   composing = false;
   composerSending = false;
   bubbleHtml = '';
@@ -395,6 +403,10 @@ function closeComposer({ keepDraft = true } = {}) {
 
 async function submitComposer({ openInT3 = false } = {}) {
   if (!composing || composerSending) return;
+  if (!composerProjectsLoaded) {
+    setComposerStatus('Loading projects…');
+    return;
+  }
   const ta = document.getElementById('cmpPrompt');
   const sel = document.getElementById('cmpProj');
   const sendBtn = document.getElementById('cmpSend');
@@ -420,6 +432,8 @@ async function submitComposer({ openInT3 = false } = {}) {
     });
     if (r && r.ok) {
       composerDraft = '';
+      composerSelected = '';
+      composerUserPicked = false;
       closeComposer({ keepDraft: false });
       react(prompt ? 'jumping' : 'waving', 1);
       note(prompt ? `Started: ${r.title || 'New thread'}` : 'Opened new thread in T3', 'ok');
@@ -482,7 +496,7 @@ async function openComposer() {
   const sel = document.getElementById('cmpProj');
   ta.value = composerDraft;
   ta.addEventListener('input', () => { composerDraft = ta.value; });
-  sel.addEventListener('change', () => { composerSelected = sel.value; ta.focus(); });
+  sel.addEventListener('change', () => { composerUserPicked = true; composerSelected = sel.value; ta.focus(); });
   ta.addEventListener('keydown', e => {
     if (e.key === 'Escape') { e.preventDefault(); closeComposer({ keepDraft: true }); return; }
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
@@ -527,12 +541,16 @@ async function openComposer() {
   try {
     const info = await window.pet.launchProjects();
     if (!composing || !info) return;
+    composerProjectsLoaded = true;
     if (Array.isArray(info.projects)) composerProjects = info.projects;
-    if (!composerSelected && info.lastProject) composerSelected = info.lastProject;
     composerActionsEnabled = info.actionsEnabled !== false;
-    populateComposerProjects();
+    populateComposerProjects(info.defaultProject || info.lastProject || '');
     updateComposerAuthUi();
-  } catch {}
+  } catch {
+    if (!composing) return;
+    composerProjectsLoaded = true;
+    populateComposerProjects();
+  }
 }
 
 if (typeof window.pet.onCompose === 'function') {
