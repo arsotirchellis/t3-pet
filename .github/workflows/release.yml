@@ -12,7 +12,7 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   check:
@@ -43,10 +43,13 @@ jobs:
       - name: Resolve and validate release version
         id: meta
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           PKG_VER="$(node -p "require('./package.json').version")"
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
             if [ -z "$TAG" ]; then
               TAG="v${PKG_VER}"
             fi
@@ -84,8 +87,9 @@ jobs:
 
       - name: Verify macOS artifacts
         shell: bash
+        env:
+          VER: ${{ needs.check.outputs.version }}
         run: |
-          VER="${{ needs.check.outputs.version }}"
           ls -lh "dist/T3-Pet-${VER}-arm64.dmg" "dist/T3-Pet-${VER}-x64.dmg"
 
       - name: Upload macOS installers
@@ -121,8 +125,9 @@ jobs:
 
       - name: Verify Windows artifact
         shell: bash
+        env:
+          VER: ${{ needs.check.outputs.version }}
         run: |
-          VER="${{ needs.check.outputs.version }}"
           ls -lh "dist/T3-Pet-Setup-${VER}.exe"
 
       - name: Upload Windows installer
@@ -136,6 +141,8 @@ jobs:
     name: Publish GitHub Release
     needs: [check, build-mac, build-win]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v7

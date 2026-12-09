@@ -15,7 +15,7 @@
 - **Nudges, not noise.** A badge and a system notification when a thread needs your approval or answer, finishes with a question for you, fails, or completes. Nothing for what was already true at start-up.
 - **One click to the thread.** Click a task in the bubble, the panel or a notification and T3 opens that exact thread (`t3code://threads/<environment>/<thread>`), on whichever machine it runs.
 - **Settle, mark unread, snooze** from the bubble or panel (optional, see [Thread actions](#thread-actions)).
-- **Scout & custom Codex pets.** Ships with **Scout** (a Star Wars-inspired explorer droid) as the default pet, with calm idle, working, asking, failed, and happy poses — or hatch your own pet from a description or reference image (every Codex pet works too).
+- **Scout & custom Codex pets.** Ships with **Scout** (a sci-fi explorer droid) as the default pet, with calm idle, working, asking, failed, and happy poses — or hatch your own pet from a description or reference image (every Codex pet works too).
 
 ## Install
 
@@ -147,7 +147,7 @@ pet only exposes `t3_thread_launch` (starting a new thread from the pet composer
 
 ## Pets
 
-T3 Pet ships with **Scout**, a compact white-ceramic and brushed-titanium Star Wars-inspired bipedal explorer droid, as the default pet (`assets/pets/scout`).
+T3 Pet ships with **Scout**, a compact white-ceramic and brushed-titanium sci-fi bipedal explorer droid, as the default pet (`assets/pets/scout`).
 
 A pet is a folder with `pet.json` and an 8×9 sprite sheet (`1536×1872`, cells of `192×208`), the
 Codex pet format. T3 Pet reads `~/.codex/pets/` (or `$CODEX_HOME/pets/`) plus its bundled pets; a

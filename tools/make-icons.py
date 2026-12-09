@@ -1,7 +1,7 @@
 """Build T3 Pet's app and menu bar tray icons from assets/brand/logo-source.png.
 
 The source is full-bleed 1:1 artwork (Scout Buddy, a matte ceramic & brushed-titanium
-Star Wars-inspired binocular droid). This script frames it into an Apple G2 continuous
+sci-fi binocular droid). This script frames it into an Apple G2 continuous
 squircle with subtle specular rim and writes:
   assets/icon-1024.png  (1024x1024 macOS HIG canvas: 824px squircle + drop shadow)
   assets/icon.png       (512x512 tight squircle for README, windows, notifications, Windows tray)
