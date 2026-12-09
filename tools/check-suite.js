@@ -1460,6 +1460,108 @@ function testTheme() {
   console.log('theme checks passed');
 }
 
+function testBubbleModel() {
+  const BM = require('../src/renderer/bubble-model');
+  const mk = (id, state, extra = {}) => ({ key: `local/${id}`, id, state, title: `Thread ${id}`, detail: '', ...extra });
+  const snap = threads => ({ ok: true, threads, environments: [{ id: 'local', isLocal: true }] });
+
+  // 10a. Always-on pinned bubble stays visible for waiting/needs-reply/failed/running/stale without hovering
+  {
+    const s = snap([
+      mk('r1', 'running'),
+      mk('w1', 'waiting'),
+      mk('d1', 'done'),
+      mk('m1', 'running', { muted: true }),
+      mk('i1', 'idle'),
+    ]);
+    const pinned = BM.computeBubbleView({ snapshot: s, mood: { anim: 'waiting', label: '1 needs you' }, hovering: false });
+    assert.strictEqual(pinned.visible, true);
+    assert.strictEqual(pinned.mode, 'pinned');
+    assert.deepStrictEqual(pinned.pinnedRows.map(t => t.id), ['w1', 'r1'], 'approval/waiting must appear ahead of running; done and muted stay out of pinned list');
+    assert.strictEqual(pinned.doneRows.length, 0);
+    assert.ok(pinned.header.includes('1 needs you') && pinned.header.includes('1 working'), 'header summarizes both need and working counts');
+    assert.strictEqual(pinned.footer, '1 done · hover for all');
+  }
+
+  // 10b. Hover expands to show both live/blocked threads AND finished/stopped threads
+  {
+    const s = snap([mk('w1', 'waiting'), mk('r1', 'running'), mk('d1', 'done'), mk('st1', 'stopped')]);
+    const hover = BM.computeBubbleView({ snapshot: s, mood: { anim: 'waiting', label: '1 needs you' }, hovering: true });
+    assert.strictEqual(hover.visible, true);
+    assert.strictEqual(hover.mode, 'hover');
+    assert.deepStrictEqual(hover.pinnedRows.map(t => t.id), ['w1', 'r1']);
+    assert.deepStrictEqual(hover.doneRows.map(t => t.id), ['d1', 'st1']);
+    assert.strictEqual(hover.footer, '');
+  }
+
+  // 10c. Truncation when more than 5 active/blocked threads exist
+  {
+    const threads = [
+      mk('w1', 'waiting'),
+      mk('q1', 'needs-reply'),
+      mk('f1', 'failed'),
+      mk('r1', 'running'),
+      mk('r2', 'running'),
+      mk('r3', 'running'),
+      mk('r4', 'running'),
+      mk('d1', 'done'),
+      mk('d2', 'done'),
+    ];
+    const pinned = BM.computeBubbleView({ snapshot: snap(threads), mood: { anim: 'waiting' }, hovering: false });
+    assert.strictEqual(pinned.mode, 'pinned');
+    assert.strictEqual(pinned.pinnedRows.length, BM.MAX_PINNED_ROWS, 'pinned mode caps at 5 rows');
+    assert.strictEqual(pinned.hiddenPinned, 2);
+    assert.deepStrictEqual(pinned.pinnedRows.map(t => t.id), ['w1', 'q1', 'f1', 'r1', 'r2'], 'urgent/blocked threads never get truncated before running threads');
+    assert.strictEqual(pinned.footer, '+2 more active · 2 done · hover for all');
+
+    const hover = BM.computeBubbleView({ snapshot: snap(threads), mood: { anim: 'waiting' }, hovering: true });
+    assert.strictEqual(hover.mode, 'hover');
+    assert.strictEqual(hover.pinnedRows.length, BM.MAX_HOVER_PINNED);
+    assert.strictEqual(hover.hiddenPinned, 1);
+    assert.strictEqual(hover.doneRows.length, 2);
+    assert.strictEqual(hover.footer, '+1 more · click for all tasks');
+  }
+
+  // 10d. When ONLY done threads exist (no live/blocked): hidden until hovered, or shown briefly on toast
+  {
+    const s = snap([mk('d1', 'done'), mk('d2', 'done')]);
+    const idleView = BM.computeBubbleView({ snapshot: s, mood: { anim: 'review' }, hovering: false });
+    assert.strictEqual(idleView.visible, false);
+    assert.strictEqual(idleView.mode, 'hidden');
+
+    const toastView = BM.computeBubbleView({
+      snapshot: s,
+      mood: { anim: 'review' },
+      hovering: false,
+      toast: { event: { key: 'local/d1', kind: 'done', title: 'Thread d1', detail: 'All done' }, heading: 'A task finished', extraCount: 0 },
+    });
+    assert.strictEqual(toastView.visible, true);
+    assert.strictEqual(toastView.mode, 'toast');
+
+    const hoverView = BM.computeBubbleView({ snapshot: s, mood: { anim: 'review' }, hovering: true });
+    assert.strictEqual(hoverView.visible, true);
+    assert.strictEqual(hoverView.mode, 'hover');
+    assert.deepStrictEqual(hoverView.doneRows.map(t => t.id), ['d1', 'd2']);
+  }
+
+  // 10e. A transient done toast while live threads exist keeps pinned live threads visible
+  {
+    const s = snap([mk('r1', 'running'), mk('d1', 'done')]);
+    const view = BM.computeBubbleView({
+      snapshot: s,
+      mood: { anim: 'running' },
+      hovering: false,
+      toast: { event: { key: 'local/d1', kind: 'done', title: 'Thread d1' }, heading: 'A task finished' },
+    });
+    assert.strictEqual(view.visible, true);
+    assert.strictEqual(view.mode, 'pinned');
+    assert.strictEqual(view.toastEvent.key, 'local/d1');
+    assert.deepStrictEqual(view.pinnedRows.map(t => t.id), ['r1']);
+  }
+
+  console.log('bubble-model checks passed');
+}
+
 async function runAll() {
   testSettingsUtil();
   testPets();
@@ -1470,6 +1572,7 @@ async function runAll() {
   testWatcher();
   await testTasks();
   testTheme();
+  testBubbleModel();
   console.log('all extended security & reliability checks passed');
 }
 

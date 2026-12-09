@@ -300,8 +300,8 @@ function ensurePetOnTop(reason) {
 }
 
 // ---------------- windows ----------------
-const PET_W = 300;
-const PET_H = 420; // tall enough for the bubble; empty space is click-through
+const PET_W = 312;
+const PET_H = 500; // tall enough for always-on live + expanded hover bubble; empty space is click-through
 
 // The pet's own position (settings.petPos, the sprite's top-left on screen) is kept separate from its
 // window. The window always stays fully on screen; near an edge the pet moves inside the window instead,
@@ -328,13 +328,15 @@ function petLayout() {
   const { w, h } = spriteSize();
   const p = currentPetPos();
   const d = displayFor(p, w, h);
-  let wx = p.x - (PET_W - 8 - w); // preferred: pet near the window's bottom-right corner
-  let wy = p.y - (PET_H - 4 - h);
-  wx = Math.min(Math.max(wx, d.x), d.x + d.width - PET_W);
-  wy = Math.min(Math.max(wy, d.y), d.y + d.height - PET_H);
+  const winW = Math.min(PET_W, d.width);
+  const winH = Math.min(PET_H, d.height);
+  let wx = p.x - (winW - 8 - w); // preferred: pet near the window's bottom-right corner
+  let wy = p.y - (winH - 4 - h);
+  wx = Math.min(Math.max(wx, d.x), d.x + d.width - winW);
+  wy = Math.min(Math.max(wy, d.y), d.y + d.height - winH);
   return {
     pet: p,
-    win: { x: Math.round(wx), y: Math.round(wy), width: PET_W, height: PET_H },
+    win: { x: Math.round(wx), y: Math.round(wy), width: winW, height: winH },
     sprite: { x: Math.round(p.x - wx), y: Math.round(p.y - wy), w, h },
   };
 }

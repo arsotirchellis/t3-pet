@@ -1,9 +1,11 @@
-// Pet window: plays a Codex pet atlas, shows a speech bubble and a badge, handles drag and click.
+// Pet window: plays a Codex pet atlas, keeps active/blocked threads always visible above the pet,
+// expands on hover to show details + finished threads, and handles drag/click.
 window.addEventListener('dragover', e => e.preventDefault());
 window.addEventListener('drop', e => e.preventDefault());
 const sprite = document.getElementById('sprite');
 const bubble = document.getElementById('bubble');
 const badge = document.getElementById('badge');
+const BM = window.BubbleModel;
 
 let cfg = null;
 let mood = { anim: 'idle', label: '' };
@@ -14,9 +16,17 @@ let current = null;
 let frame = 0;
 let holding = false;
 let frameTimer = null;
-let bubbleTimer = null;
 let hovering = false;
+let hoverLeaveTimer = null;
+let activeToast = null;     // { event, heading, extraCount }
+let toastTimer = null;
+let showProblemToast = false;
+let problemTimer = null;
+let activeNote = null;      // { text, kind }
+let noteTimer = null;
 let lastWave = Date.now();
+
+const HOVER_LEAVE_MS = 380;
 
 // How each activity looks. "calm" (default): play the row slowly once, then hold its last pose.
 // The atlas row names are the Codex pet contract; the mapping is ours.
@@ -182,42 +192,88 @@ function react(state, loops = 1) {
 
 // ---------- bubble ----------
 const LABEL = { waiting: 'Needs your decision', 'needs-reply': 'Asking you', failed: 'Failed', running: 'Working', stale: 'Stalled (T3 not running)', done: 'Finished', stopped: 'Stopped', idle: 'Quiet' };
-const VALID_STATES = new Set(Object.keys(LABEL));
-function safeState(state) {
-  return typeof state === 'string' && VALID_STATES.has(state) ? state : 'idle';
-}
+const EVENT_HEAD = { waiting: 'Needs your decision', 'needs-reply': 'A task is asking you', failed: 'Something failed', done: 'A task finished' };
+const QUICK = new Set(['done', 'stopped', 'failed', 'needs-reply', 'running', 'stale', 'waiting']);
 
 function esc(s) {
   return String(s || '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 }
 
-// Quick actions on finished rows: settle (needs thread actions on) and hide from the pet.
-// Every listed row gets them: T3 applies a settle on a running thread when its turn ends.
-const QUICK = ['done', 'stopped', 'failed', 'needs-reply', 'running', 'stale', 'waiting'];
-function rowHtml(key, state, title, detail, label, machine) {
-  const st = safeState(state);
+function fullRowHtml(key, state, title, detail, label, machine, extraClass = '') {
+  const st = BM.safeState(state);
   const icons = window.ICONS || {};
-  const quick = QUICK.includes(st)
+  const quick = QUICK.has(st)
     ? `<div class="qa"><button data-act="settle" title="Settle">${icons.check || '✓'}</button><button data-act="dismiss" title="Hide until it changes">${icons.eyeOff || '×'}</button></div>`
     : '';
-  return `<div class="row ${st}" data-thread="${esc(key)}"><span class="dot"></span><div class="txt">
+  return `<div class="row ${st}${extraClass ? ' ' + extraClass : ''}" data-thread="${esc(key)}"><span class="dot"></span><div class="txt">
       <span class="t">${esc(title)}</span>
       <span class="d">${esc(label)}${machine ? ' · ' + esc(machine) : ''}${detail ? ': ' + esc(detail) : ''}</span>
     </div>${quick}</div>`;
 }
 
-function renderSummary() {
-  if (!snapshot) return '<div class="head">Looking for T3…</div>';
-  if (!snapshot.ok) {
-    const pr = snapshot.problem;
-    return `<div class="head">${pr ? esc(mood.label) : "I can't read T3"}</div><div class="d">${esc(pr ? pr.text : snapshot.error)}</div><div class="more">Click me to fix it</div>`;
+function compactRowHtml(key, state, title, machine, extraClass = '') {
+  const st = BM.safeState(state);
+  const tag = BM.SHORT_TAG[st] || LABEL[st] || '';
+  const suffix = machine ? `${tag} · ${machine}` : tag;
+  return `<div class="row compact ${st}${extraClass ? ' ' + extraClass : ''}" data-thread="${esc(key)}"><span class="dot"></span><span class="t">${esc(title)}</span><span class="tag">${esc(suffix)}</span></div>`;
+}
+
+function renderNoteHtml() {
+  if (!activeNote) return '';
+  return `<div class="note ${esc(activeNote.kind || '')}">${esc(activeNote.text)}</div>`;
+}
+
+function renderBubbleHtml(view) {
+  const multi = !!(snapshot && (snapshot.environments || []).length > 1);
+  const machineOf = t => (multi && !t.isLocal ? t.envLabel : '');
+
+  if (view.mode === 'loading') {
+    return `<div class="head">${esc(view.header)}</div>`;
   }
-  const active = snapshot.threads.filter(t => t.state !== 'idle' && !t.muted);
-  if (!active.length) return `<div class="head"><span class="mood idle"></span>All caught up</div><div class="d solo">Nothing is running or waiting for you. Click me for the task list.</div>`;
-  const multi = (snapshot.environments || []).length > 1;
-  const rows = active.slice(0, 3).map(t => rowHtml(t.key || t.id, t.state, t.title, t.detail, LABEL[safeState(t.state)], multi && !t.isLocal ? t.envLabel : '')).join('');
-  const more = active.length > 3 ? `<div class="more">+${active.length - 3} more · click for all tasks</div>` : '';
-  return `<div class="head"><span class="mood ${esc(mood.anim)}"></span>${esc(mood.label)}</div>${rows}${more}`;
+  if (view.mode === 'problem') {
+    const pr = snapshot && snapshot.problem;
+    return `<div class="head">${esc(view.header)}</div><div class="d solo">${esc(pr ? pr.text : (snapshot && snapshot.error) || '')}</div><div class="more">${esc(view.footer)}</div>`;
+  }
+  if (view.mode === 'toast' && view.toastEvent) {
+    const e = view.toastEvent;
+    const more = view.footer ? `<div class="more">${esc(view.footer)}</div>` : '';
+    return `<div class="head"><span class="mood ${esc(view.moodAnim)}"></span>${esc(view.header)}</div>${fullRowHtml(e.key, e.kind, e.title, e.detail, 'Click to open', e.envLabel, 'toast-row')}${more}${renderNoteHtml()}`;
+  }
+  if (view.mode === 'pinned') {
+    const toastBanner = view.toastEvent
+      ? compactRowHtml(view.toastEvent.key, view.toastEvent.kind, view.toastEvent.title, view.toastEvent.envLabel, 'toast-row')
+      : '';
+    const rows = view.pinnedRows
+      .map(t => compactRowHtml(t.key || t.id, t.state, t.title, machineOf(t)))
+      .join('');
+    const more = view.footer ? `<div class="more">${esc(view.footer)}</div>` : '';
+    return `<div class="head"><span class="mood ${esc(view.moodAnim)}"></span>${esc(view.header)}</div>${toastBanner}${rows}${more}${renderNoteHtml()}`;
+  }
+  if (view.mode === 'hover') {
+    if (!view.pinnedRows.length && !view.doneRows.length) {
+      return `<div class="head"><span class="mood idle"></span>All caught up</div><div class="d solo">Nothing is running or waiting for you. Click me for the task list.</div>${renderNoteHtml()}`;
+    }
+    let sections = '';
+    if (view.pinnedRows.length) {
+      const liveRows = view.pinnedRows
+        .map(t => fullRowHtml(t.key || t.id, t.state, t.title, t.detail, LABEL[BM.safeState(t.state)], machineOf(t)))
+        .join('');
+      sections += liveRows;
+    }
+    if (view.doneRows.length) {
+      const totalDone = view.doneRows.length + view.hiddenDone;
+      const doneRows = view.doneRows
+        .map(t => fullRowHtml(t.key || t.id, t.state, t.title, t.detail, LABEL[BM.safeState(t.state)], machineOf(t)))
+        .join('');
+      const head = view.pinnedRows.length
+        ? `<div class="sec-head"><span>Finished</span><span class="cnt">${totalDone}</span></div>`
+        : '';
+      sections += head + doneRows;
+    }
+    const more = view.footer ? `<div class="more">${esc(view.footer)}</div>` : '';
+    return `<div class="head"><span class="mood ${esc(view.moodAnim)}"></span>${esc(view.header)}</div><div class="rows-scroll">${sections}</div>${more}${renderNoteHtml()}`;
+  }
+  return '';
 }
 
 /** Make `cur`'s children match `next`'s, reusing elements so hover state survives (no flicker). */
@@ -245,9 +301,21 @@ function morph(cur, next) {
 }
 
 let bubbleHtml = '';
-let noteTimer = null;
-function showBubble(html, ms) {
-  // Update in place only when the content changed: replacing it every refresh made the row under the mouse flicker.
+function syncBubble() {
+  const view = BM.computeBubbleView({
+    snapshot,
+    mood,
+    hovering,
+    toast: activeToast,
+    showProblem: showProblemToast,
+  });
+  bubble.classList.toggle('pinned', view.mode === 'pinned');
+  bubble.classList.toggle('hover', view.mode === 'hover');
+  if (!view.visible) {
+    bubble.classList.add('hidden');
+    return;
+  }
+  const html = renderBubbleHtml(view);
   if (html !== bubbleHtml) {
     const t = document.createElement('template');
     t.innerHTML = html;
@@ -256,8 +324,6 @@ function showBubble(html, ms) {
   }
   positionBubble();
   bubble.classList.remove('hidden');
-  clearTimeout(bubbleTimer);
-  if (ms) bubbleTimer = setTimeout(() => { if (!hovering) bubble.classList.add('hidden'); }, ms);
 }
 
 // ---------- placement: where the pet sits in its window, and where the bubble fits ----------
@@ -275,13 +341,16 @@ function positionBubble() {
   if (!layout) return;
   const W = window.innerWidth;
   const H = window.innerHeight;
-  const bw = bubble.offsetWidth || 272;
-  const bh = bubble.offsetHeight || 120;
+  const bw = bubble.offsetWidth || 286;
   const gap = 10;
   const cx = layout.x + layout.w / 2;
-  const spaceAbove = layout.y - gap;
-  const spaceBelow = H - (layout.y + layout.h) - gap;
-  const below = spaceAbove < bh + 4 && spaceBelow > spaceAbove;
+  const spaceAbove = layout.y - gap - 4;
+  const spaceBelow = H - (layout.y + layout.h) - gap - 4;
+  const prelimBh = bubble.offsetHeight || 120;
+  const below = spaceAbove < Math.min(prelimBh, 150) && spaceBelow > spaceAbove;
+  const availH = below ? spaceBelow : spaceAbove;
+  bubble.style.setProperty('--rows-max-h', `${Math.max(84, Math.floor(availH - 72))}px`);
+  const bh = bubble.offsetHeight || prelimBh;
   const top = below ? layout.y + layout.h + gap : Math.max(4, layout.y - gap - bh);
   const left = Math.min(Math.max(cx - bw * 0.78, 4), W - bw - 4);
   const tail = Math.min(Math.max(cx - left, 22), bw - 22);
@@ -293,11 +362,6 @@ function positionBubble() {
 window.pet.onLayout(applyLayout);
 window.pet.layout().then(applyLayout);
 
-function hideBubbleSoon() {
-  clearTimeout(bubbleTimer);
-  bubbleTimer = setTimeout(() => { if (!hovering) bubble.classList.add('hidden'); }, 1200);
-}
-
 function updateBadge() {
   const c = (snapshot && snapshot.counts) || {};
   const need = (c.waiting || 0) + (c['needs-reply'] || 0);
@@ -307,7 +371,18 @@ function updateBadge() {
   else badge.className = 'hidden';
 }
 
-const EVENT_HEAD = { waiting: 'I need your decision', 'needs-reply': 'A task is asking you', failed: 'Something failed', done: 'A task finished' };
+function setToast(event, extraCount, ms) {
+  activeToast = {
+    event,
+    heading: EVENT_HEAD[event.kind] || 'Update',
+    extraCount: extraCount || 0,
+  };
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    activeToast = null;
+    syncBubble();
+  }, ms);
+}
 
 let lastProblem = null;
 function onTasks(p) {
@@ -322,40 +397,50 @@ function onTasks(p) {
   updateBadge();
   if (p.events && p.events.length) {
     const e = p.events[0];
-    showBubble(`<div class="head">${esc(EVENT_HEAD[e.kind] || 'Update')}</div>
-      ${rowHtml(e.key, e.kind, e.title, e.detail, 'Click to open', e.envLabel)}
-      ${p.events.length > 1 ? `<div class="more">+${p.events.length - 1} more update(s)</div>` : ''}`, 9000);
+    setToast(e, p.events.length - 1, 8000);
     if (e.kind === 'done') react('jumping', 1);
     else if (e.kind === 'waiting' || e.kind === 'needs-reply') react('waving', 1);
     else if (e.kind === 'failed') react('failed', 1);
   } else if (newProblem) {
-    showBubble(renderSummary(), 12000);
+    showProblemToast = true;
+    clearTimeout(problemTimer);
+    problemTimer = setTimeout(() => { showProblemToast = false; syncBubble(); }, 12000);
     react('waving', 1);
-  } else if (hovering) {
-    showBubble(renderSummary());
   }
+  syncBubble();
   if (!override && mood.anim !== prevAnim) restart();
 }
 
 // ---------- mouse: capture only over the pet and bubble; drag; click ----------
-for (const el of [sprite, bubble]) {
-  el.addEventListener('mouseenter', () => {
-    window.pet.mouse(true);
+function onEnterInteractive() {
+  clearTimeout(hoverLeaveTimer);
+  window.pet.mouse(true);
+  if (!hovering) {
     hovering = true;
-    if (el === sprite) showBubble(renderSummary());
-  });
-  el.addEventListener('mouseleave', () => {
+    syncBubble();
+  }
+}
+function onLeaveInteractive() {
+  if (drag) return;
+  window.pet.mouse(false);
+  clearTimeout(hoverLeaveTimer);
+  hoverLeaveTimer = setTimeout(() => {
     if (drag) return;
+    if (sprite.matches(':hover') || bubble.matches(':hover')) return;
     hovering = false;
-    window.pet.mouse(false);
-    hideBubbleSoon();
-  });
+    syncBubble();
+  }, HOVER_LEAVE_MS);
+}
+for (const el of [sprite, bubble]) {
+  el.addEventListener('mouseenter', onEnterInteractive);
+  el.addEventListener('mouseleave', onLeaveInteractive);
 }
 window.addEventListener('blur', () => {
   if (drag) return;
+  clearTimeout(hoverLeaveTimer);
   hovering = false;
   window.pet.mouse(false);
-  hideBubbleSoon();
+  syncBubble();
 });
 
 let drag = null;
@@ -391,7 +476,12 @@ sprite.addEventListener('pointercancel', () => {
   drag = null;
   sprite.classList.remove('dragging');
   if (moved) { override = null; restart(); window.pet.dragEnd(); }
-  if (!sprite.matches(':hover') && !bubble.matches(':hover')) { hovering = false; window.pet.mouse(false); hideBubbleSoon(); }
+  if (!sprite.matches(':hover') && !bubble.matches(':hover')) {
+    clearTimeout(hoverLeaveTimer);
+    hovering = false;
+    window.pet.mouse(false);
+    syncBubble();
+  }
 });
 sprite.addEventListener('pointerup', e => {
   if (!drag) return;
@@ -412,19 +502,16 @@ sprite.addEventListener('pointerup', e => {
   }
 });
 sprite.addEventListener('contextmenu', e => { e.preventDefault(); window.pet.menu(); });
+
 /** A short line at the bottom of the bubble (no native dialogs). */
 function note(text, kind) {
-  let el = bubble.querySelector('.note');
-  if (!el) {
-    el = document.createElement('div');
-    bubble.appendChild(el);
-  }
-  el.className = `note ${kind || ''}`;
-  el.textContent = text;
-  bubbleHtml = ''; // the bubble now differs from the rendered summary: allow the next refresh to redraw it
-  positionBubble();
+  activeNote = { text, kind: kind || '' };
   clearTimeout(noteTimer);
-  noteTimer = setTimeout(() => { if (el.isConnected) el.remove(); }, 5000);
+  noteTimer = setTimeout(() => {
+    activeNote = null;
+    syncBubble();
+  }, 4500);
+  syncBubble();
 }
 
 bubble.addEventListener('click', async e => {
