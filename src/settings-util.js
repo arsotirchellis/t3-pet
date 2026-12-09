@@ -183,6 +183,7 @@ function normalizeSettings(raw, defaults = {}, { validateModelId = defaultValida
     position: normalizePos(src.position),
     petPos: normalizePos(src.petPos),
     petHidden: normalizeBool(src.petHidden, Boolean(def.petHidden)),
+    lastLaunchProject: normalizeString(src.lastLaunchProject, def.lastLaunchProject || '', { allowEmpty: true }),
     keys: normalizeStringMap(src.keys),
     secrets: normalizeStringMap(src.secrets),
     openAtLogin: normalizeBool(src.openAtLogin, Boolean(def.openAtLogin)),

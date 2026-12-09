@@ -1,7 +1,9 @@
 // Builds the pet's task snapshot from T3's MCP tools: this machine plus every linked environment.
 // Falls back to reading this machine's T3 database when the MCP route is unavailable.
+const crypto = require('crypto');
 const os = require('os');
 const watcher = require('./watcher');
+const { isSafeId } = require('./settings-util');
 
 const ACTIVE = new Set(['preparing', 'queued', 'starting', 'running']);
 const UNREAD_WINDOW_MS = 30 * 60e3; // T3 marks a finished thread read on its own 30 minutes after it completes
@@ -125,15 +127,147 @@ class TaskSource {
     const c = this.projects.get(k);
     if (c && Date.now() - c.at < 5 * 60e3) return c.names;
     const names = new Map();
+    const items = [];
     try {
       const r = await this.client.call('t3_project_list', { ...(isLocal ? {} : { environmentId: envId }), limit: 200 });
-      for (const p of r.projects || []) names.set(p.projectId || p.id, p.title || p.name || '');
-      this.projects.set(k, { at: Date.now(), names });
+      for (const p of r.projects || []) {
+        const id = p.projectId || p.id;
+        const title = p.title || p.name || '';
+        if (!id) continue;
+        names.set(id, title);
+        if (p.deletedAt || p.archivedAt) continue;
+        const isSyntheticScratch = title.toLowerCase() === 'no project' && !p.repositoryIdentity && /scratch/i.test(String(p.workspaceRoot || ''));
+        if (isSyntheticScratch) continue;
+        items.push({
+          id,
+          title: title || 'Untitled project',
+          updatedAt: p.updatedAt || p.createdAt || '',
+        });
+      }
+      this.projects.set(k, { at: Date.now(), names, items });
       return names;
     } catch (e) {
       if (c) return c.names;
       return names;
     }
+  }
+
+  /** Normalized array of environments ([local, ...links]) from `this.envs` (or `this.last.environments`). */
+  envListFrom(envsObj) {
+    if (envsObj && envsObj.localId) {
+      return [
+        { id: envsObj.localId, label: os.hostname(), isLocal: true, status: 'reachable' },
+        ...(envsObj.links || []).map(l => ({ ...l, isLocal: false })),
+      ];
+    }
+    return (this.last && Array.isArray(this.last.environments)) ? this.last.environments : [];
+  }
+
+  /** All non-archived projects across reachable machines for the quick-launch thread picker. */
+  async listLaunchProjects() {
+    let envsObj = this.envs;
+    if (!envsObj || !envsObj.localId) {
+      try { envsObj = await this.environments(); } catch { envsObj = null; }
+    }
+    const envs = this.envListFrom(envsObj);
+    const recentByProject = new Map();
+    if (this.last && Array.isArray(this.last.threads)) {
+      for (const t of this.last.threads) {
+        if (!t || !t.projectKey) continue;
+        const ts = watcher.parseTs(t.updatedAt);
+        if (ts > (recentByProject.get(t.projectKey) || 0)) recentByProject.set(t.projectKey, ts);
+      }
+    }
+    const out = [];
+    const seen = new Set();
+    if (envs.length) {
+      for (const env of envs) {
+        if (!isEnvHealthy(env)) continue;
+        await this.projectNames(env.id, env.isLocal);
+        const entry = this.projects.get(env.isLocal ? 'local' : env.id);
+        const list = (entry && Array.isArray(entry.items)) ? entry.items : [];
+        for (const p of list) {
+          const key = `${env.id}/${p.id}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          out.push({
+            key,
+            projectId: p.id,
+            envId: env.id,
+            envLabel: env.label,
+            isLocal: !!env.isLocal,
+            name: p.title,
+            recentTs: Math.max(recentByProject.get(key) || 0, watcher.parseTs(p.updatedAt)),
+          });
+        }
+      }
+    }
+    // Fallback to projects seen in the last snapshot (e.g., DB-only mode when MCP read isn't connected yet).
+    if (!out.length && this.last && Array.isArray(this.last.projects)) {
+      const localEnv = (this.last.environments || []).find(e => e.isLocal) || { id: 'local', label: os.hostname(), isLocal: true };
+      for (const p of this.last.projects) {
+        const slash = String(p.key || '').indexOf('/');
+        if (slash === -1) continue;
+        const envId = p.key.slice(0, slash);
+        const projectId = p.key.slice(slash + 1);
+        if (!projectId || seen.has(p.key)) continue;
+        seen.add(p.key);
+        out.push({
+          key: p.key,
+          projectId,
+          envId,
+          envLabel: p.envLabel || localEnv.label,
+          isLocal: envId === localEnv.id,
+          name: p.name || 'Untitled project',
+          recentTs: recentByProject.get(p.key) || 0,
+        });
+      }
+    }
+    out.sort((a, b) => (b.recentTs - a.recentTs) || (Number(b.isLocal) - Number(a.isLocal)) || a.name.localeCompare(b.name));
+    return out;
+  }
+
+  /** Kick off a brand-new top-level thread in T3 Code via `t3_thread_launch` (requires actions sign-in). */
+  async launchThread({ projectId = '', envId = '', scratch = false, prompt = '' } = {}) {
+    const cleanPrompt = typeof prompt === 'string' ? prompt.trim().slice(0, 20000) : '';
+    const useScratch = !!scratch || !projectId;
+    if (!useScratch && !isSafeId(projectId)) {
+      throw new Error('Selected project is invalid.');
+    }
+    if (envId && !isSafeId(envId)) {
+      throw new Error('Selected machine is invalid.');
+    }
+    const envs = this.envListFrom(this.envs);
+    const targetEnv = envId ? envs.find(e => e.id === envId) : envs.find(e => e.isLocal);
+    const isRemote = !!(envId && targetEnv && !targetEnv.isLocal);
+
+    const firstLine = cleanPrompt.split(/\r?\n/).find(l => l.trim()) || '';
+    const title = firstLine ? watcher.clip(firstLine, 64) : 'New thread';
+    const args = {
+      title,
+      generateTitle: !!cleanPrompt,
+      clientRequestId: crypto.randomUUID(),
+    };
+    if (isRemote) args.environmentId = envId;
+    if (useScratch) args.scratch = true;
+    else args.projectId = projectId;
+    if (cleanPrompt) args.message = cleanPrompt;
+
+    const r = await this.client.call('t3_thread_launch', args, 'actions');
+    const threadId = (r && (r.threadId || (r.thread && (r.thread.threadId || r.thread.id)) || r.id)) || null;
+    const resEnvId = (r && (r.environmentId || (r.thread && r.thread.environmentId))) || (targetEnv && targetEnv.id) || envId || null;
+
+    this.remoteGen++;
+    if (resEnvId && this.remote.has(resEnvId)) {
+      this.remote.get(resEnvId).at = 0;
+    }
+    return {
+      ok: true,
+      threadId,
+      envId: resEnvId,
+      title: (r && (r.title || (r.thread && r.thread.title))) || title,
+      link: (r && r.link) || null,
+    };
   }
 
   /** T3's scheduled tasks on one machine (cached 5 minutes). Used to mute automation threads. */

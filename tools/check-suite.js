@@ -113,6 +113,7 @@ function testSettingsUtil() {
     falModel: '../evil?x=1',
     veniceModel: 'valid-model_1',
     codexModel: 'gpt-5\x00\n  ',
+    lastLaunchProject: 'local-env/mcp:proj-1',
     muted: {
       projects: ['p1', 'p1', '', 42, 'x'.repeat(400), 'p2'],
       schedules: ['s1', 's1'],
@@ -134,6 +135,7 @@ function testSettingsUtil() {
   assert.strictEqual(norm.falModel, defaults.falModel, 'invalid falModel falls back to default');
   assert.strictEqual(norm.veniceModel, 'valid-model_1');
   assert.strictEqual(norm.codexModel, 'gpt-5');
+  assert.strictEqual(norm.lastLaunchProject, 'local-env/mcp:proj-1');
   assert.deepStrictEqual(norm.muted, { projects: ['p1', 'p2'], schedules: ['s1'] });
   assert.deepStrictEqual(norm.keys, { fal: 'k1' });
   assert.deepStrictEqual(norm.secrets, { read: 'enc' });
@@ -1307,6 +1309,136 @@ async function testTasks() {
     assert.ok(ts.reads.has('keep/r249'), 'candidate key must be retained in reads');
     assert.ok(ts.dismissed.size <= 200, `dismissed cache must be bounded <= 200 (got ${ts.dismissed.size})`);
     assert.ok(ts.scheduleOf.size <= 500, `scheduleOf cache must be bounded <= 500 (got ${ts.scheduleOf.size})`);
+  }
+
+  // 8e. listLaunchProjects & launchThread (quick new-thread launch from pet)
+  {
+    const calls = [];
+    const client = {
+      async call(tool, args, kind) {
+        calls.push({ tool, args, kind });
+        if (tool === 't3_environment_links') {
+          return {
+            environmentId: 'env-local',
+            links: [
+              { environmentId: 'env-remote', label: 'Build Box', status: 'reachable' },
+              { environmentId: 'env-down', label: 'Offline Box', status: 'unreachable' },
+            ],
+          };
+        }
+        if (tool === 't3_project_list') {
+          if (args.environmentId === 'env-remote') {
+            return {
+              projects: [
+                { id: 'mcp:rem-1', title: 'Remote API', updatedAt: nowIso(-1) },
+              ],
+            };
+          }
+          return {
+            projects: [
+              { id: 'mcp:loc-old', title: 'Older Local', updatedAt: nowIso(-120) },
+              { id: 'mcp:loc-new', title: 'T3 Pet', updatedAt: nowIso(-5) },
+              { id: 'mcp:archived', title: 'Archived', archivedAt: nowIso(-10) },
+              { id: 'mcp:deleted', title: 'Deleted', deletedAt: nowIso(-10) },
+              { id: 'mcp:scratch-synth', title: 'No project', workspaceRoot: '/Users/me/.t3/scratch', repositoryIdentity: null, updatedAt: nowIso(-2) },
+            ],
+          };
+        }
+        if (tool === 't3_thread_launch') {
+          if (args.message === 'FORCE_ACTIONS_OFF') {
+            const err = new Error('Thread actions are turned off');
+            err.code = 'actions_off';
+            throw err;
+          }
+          return {
+            threadId: 'thr-new-1',
+            environmentId: args.environmentId || 'env-local',
+            title: args.title,
+            link: 't3code://threads/env-local/thr-new-1',
+          };
+        }
+        throw new Error(`unexpected tool ${tool}`);
+      },
+    };
+    const ts = new TaskSource({ client, getSettings: () => ({}) });
+    const projs = await ts.listLaunchProjects();
+    assert.deepStrictEqual(
+      projs.map(p => p.key),
+      ['env-remote/mcp:rem-1', 'env-local/mcp:loc-new', 'env-local/mcp:loc-old'],
+      'listLaunchProjects must filter archived/deleted/synthetic-scratch/unreachable and sort by recency'
+    );
+    assert.strictEqual(projs[0].envLabel, 'Build Box');
+    assert.strictEqual(projs[0].isLocal, false);
+    assert.strictEqual(projs[1].isLocal, true);
+
+    // Local launch with prompt
+    calls.length = 0;
+    const locRes = await ts.launchThread({
+      projectId: 'mcp:loc-new',
+      envId: 'env-local',
+      prompt: 'Fix the failing unit test\nwith details',
+    });
+    assert.strictEqual(locRes.ok, true);
+    assert.strictEqual(locRes.threadId, 'thr-new-1');
+    assert.strictEqual(calls.length, 1);
+    assert.strictEqual(calls[0].tool, 't3_thread_launch');
+    assert.strictEqual(calls[0].kind, 'actions');
+    assert.strictEqual(calls[0].args.projectId, 'mcp:loc-new');
+    assert.strictEqual(calls[0].args.environmentId, undefined, 'local launch must omit environmentId');
+    assert.strictEqual(calls[0].args.scratch, undefined);
+    assert.strictEqual(calls[0].args.title, 'Fix the failing unit test');
+    assert.strictEqual(calls[0].args.generateTitle, true);
+    assert.strictEqual(calls[0].args.message, 'Fix the failing unit test\nwith details');
+    assert.ok(typeof calls[0].args.clientRequestId === 'string' && calls[0].args.clientRequestId.length > 8);
+
+    // Remote launch with empty prompt marks remote cache stale
+    calls.length = 0;
+    ts.remote.set('env-remote', { at: Date.now(), threads: [] });
+    const remRes = await ts.launchThread({
+      projectId: 'mcp:rem-1',
+      envId: 'env-remote',
+      prompt: '   ',
+    });
+    assert.strictEqual(remRes.ok, true);
+    assert.strictEqual(calls[0].args.environmentId, 'env-remote');
+    assert.strictEqual(calls[0].args.projectId, 'mcp:rem-1');
+    assert.strictEqual(calls[0].args.title, 'New thread');
+    assert.strictEqual(calls[0].args.generateTitle, false);
+    assert.strictEqual('message' in calls[0].args, false);
+    assert.strictEqual(ts.remote.get('env-remote').at, 0, 'remote cache must be invalidated after remote launch');
+
+    // Scratch launch omits projectId and sets scratch: true
+    calls.length = 0;
+    await ts.launchThread({ scratch: true, prompt: 'Quick scratch check' });
+    assert.strictEqual(calls[0].args.scratch, true);
+    assert.strictEqual('projectId' in calls[0].args, false);
+
+    // Unsafe IDs rejected before calling MCP
+    calls.length = 0;
+    await assert.rejects(() => ts.launchThread({ projectId: '../escape', prompt: 'hi' }), /invalid/i);
+    await assert.rejects(() => ts.launchThread({ projectId: 'mcp:loc-new', envId: 'bad/env', prompt: 'hi' }), /invalid/i);
+    assert.strictEqual(calls.length, 0, 'invalid projectId/envId must not invoke MCP');
+
+    // actions_off error propagates cleanly
+    await assert.rejects(
+      () => ts.launchThread({ scratch: true, prompt: 'FORCE_ACTIONS_OFF' }),
+      e => e.code === 'actions_off'
+    );
+
+    // Fallback to this.last.projects when MCP environments() fails (e.g. DB-only mode)
+    const fbTs = new TaskSource({
+      client: { async call() { throw new Error('offline'); } },
+      getSettings: () => ({}),
+    });
+    fbTs.last = {
+      environments: [{ id: 'db-env', label: 'My Mac', isLocal: true }],
+      projects: [{ key: 'db-env/p-db', name: 'Offline Repo', envLabel: 'My Mac' }],
+      threads: [{ projectKey: 'db-env/p-db', updatedAt: nowIso(-3) }],
+    };
+    const fbProjs = await fbTs.listLaunchProjects();
+    assert.strictEqual(fbProjs.length, 1);
+    assert.strictEqual(fbProjs[0].projectId, 'p-db');
+    assert.strictEqual(fbProjs[0].name, 'Offline Repo');
   }
 
   console.log('tasks checks passed');

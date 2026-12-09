@@ -20,6 +20,8 @@ contextBridge.exposeInMainWorld('pet', {
   getT3: () => ipcRenderer.send('t3:get'),
   openThread: key => ipcRenderer.send('t3:openThread', String(key)),
   threadAction: (key, action) => ipcRenderer.invoke('thread:action', { key, action }),
+  launchProjects: () => ipcRenderer.invoke('thread:projects'),
+  launchThread: req => ipcRenderer.invoke('thread:launch', req),
   enableActions: () => ipcRenderer.invoke('actions:enable'),
   disableActions: () => ipcRenderer.invoke('actions:disable'),
   // panel

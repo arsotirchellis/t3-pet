@@ -55,6 +55,7 @@ const DEFAULTS = {
   t3DbPath: watcher.DEFAULT_DB,
   t3App: defaultT3App(),
   position: null,
+  lastLaunchProject: '',
   keys: {},
   secrets: {},
   openAtLogin: false,
@@ -165,6 +166,10 @@ function saveSecret(name, value) {
 function getKey(name) {
   const enc = settings.keys && settings.keys[name];
   return enc ? decrypt(enc) : null;
+}
+function hasValidActions() {
+  const actions = loadSecret('actions');
+  return !!(actions && !(actions.expiresAt && Number.isFinite(Date.parse(actions.expiresAt)) && Date.parse(actions.expiresAt) <= Date.now()));
 }
 function publicSettings() {
   const { keys, secrets, ...rest } = settings;
@@ -635,10 +640,25 @@ function trayImage() {
   }
   return nativeImage.createFromPath(ICON).resize({ width: 16, height: 16 });
 }
+function openQuickCompose() {
+  if (!petVisible()) setPetVisible(true, 'new thread');
+  if (!petWin || petWin.isDestroyed()) return;
+  const trigger = () => {
+    if (!petWin || petWin.isDestroyed()) return;
+    if (IS_MAC) app.focus({ steal: true });
+    petWin.show();
+    petWin.focus();
+    ensurePetOnTop('check');
+    send(petWin, 'pet:compose', {});
+  };
+  if (petWin.webContents.isLoading()) petWin.webContents.once('did-finish-load', trigger);
+  else trigger();
+}
 function trayMenu() {
   const pets = listPets();
   const cur = currentPet();
   return Menu.buildFromTemplate([
+    { label: 'New thread…', click: openQuickCompose },
     { label: 'Open tasks', click: () => openPanel('tasks') },
     { label: 'Build a new pet…', click: () => openPanel('build') },
     { label: 'Switch pet', submenu: pets.length ? pets.map(p => ({ label: p.displayName, type: 'radio', checked: !!cur && p.id === cur.id, click: () => setPet(p.id) })) : [{ label: 'No pets yet', enabled: false }] },
@@ -776,6 +796,14 @@ onIpc('pet:dragEnd', 'pet', () => {
 handleIpc('pet:layout', 'pet', () => petLayout().sprite);
 onIpc('pet:click', 'pet', () => togglePanel('tasks'));
 onIpc('pet:menu', 'pet', () => { if (petWin && !petWin.isDestroyed()) trayMenu().popup({ window: petWin }); });
+onIpc('pet:focus', 'pet', () => {
+  if (petWin && !petWin.isDestroyed()) {
+    if (IS_MAC) app.focus({ steal: true });
+    petWin.show();
+    petWin.focus();
+    ensurePetOnTop('check');
+  }
+});
 onIpc('t3:focus', 'panel', () => focusT3());
 onIpc('t3:get', 'panel', () => shell.openExternal('https://github.com/pingdotgg/t3code').catch(() => {}));
 onIpc('t3:openThread', 'either', (_e, key) => { if (typeof key === 'string') openThread(key); });
@@ -798,18 +826,51 @@ handleIpc('thread:action', 'either', async (_e, req) => {
     return { ok: false, error: e.message, needsActions: e.code === 'actions_off' };
   }
 });
-handleIpc('actions:enable', 'panel', async () => {
+handleIpc('thread:projects', 'either', async () => {
+  const projects = await tasks.listLaunchProjects().catch(() => []);
+  return {
+    projects,
+    lastProject: settings.lastLaunchProject || '',
+    actionsEnabled: hasValidActions(),
+  };
+});
+handleIpc('thread:launch', 'either', async (_e, req) => {
+  const safe = req && typeof req === 'object' ? req : {};
+  const prompt = typeof safe.prompt === 'string' ? safe.prompt.trim() : '';
+  const scratch = !!safe.scratch || !safe.projectId;
+  const projectId = scratch ? '' : String(safe.projectId || '');
+  const envId = typeof safe.envId === 'string' ? safe.envId : '';
+  const openInT3 = !!safe.openInT3 || !prompt;
+  try {
+    const res = await tasks.launchThread({ projectId, envId, scratch, prompt });
+    settings.lastLaunchProject = scratch ? 'scratch' : (envId ? `${envId}/${projectId}` : projectId);
+    saveSettings();
+    requestPoll();
+    if (openInT3 && res.threadId) {
+      openThreadTarget(res.envId || localEnvironmentId(), res.threadId);
+    } else if (openInT3) {
+      focusT3();
+    }
+    return res;
+  } catch (e) {
+    return { ok: false, error: e.message, needsActions: e.code === 'actions_off' };
+  }
+});
+handleIpc('actions:enable', 'either', async (event) => {
   dialogCount++;
   let response;
+  const parentWin = (panelWin && !panelWin.isDestroyed() && event && event.sender === panelWin.webContents)
+    ? panelWin
+    : (petWin && !petWin.isDestroyed() ? petWin : undefined);
   try {
-    const r = await dialog.showMessageBox(panelWin && !panelWin.isDestroyed() ? panelWin : undefined, {
+    const r = await dialog.showMessageBox(parentWin, {
       type: 'warning',
       buttons: ['Cancel', 'Enable Full Access'],
       defaultId: 0,
       cancelId: 0,
       title: 'Enable Thread Actions?',
       message: 'Allow T3 Pet to sign in to T3 Code with full access?',
-      detail: 'Thread actions (settle, mark unread, snooze) require a 30-day full-access sign-in that can also start threads and run commands in T3. You can turn it off or revoke it at any time.',
+      detail: 'Starting threads and organizing tasks (settle, mark unread, snooze) require a 30-day full-access sign-in in T3 Code. You can turn it off or revoke it at any time.',
     });
     response = r.response;
   } finally {

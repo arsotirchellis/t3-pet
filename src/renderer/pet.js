@@ -18,6 +18,13 @@ let holding = false;
 let frameTimer = null;
 let hovering = false;
 let hoverLeaveTimer = null;
+let composing = false;
+let composerDraft = '';
+let composerSelected = '';
+let composerProjects = [];
+let composerActionsEnabled = true;
+let composerSending = false;
+let composerEnabling = false;
 let activeToast = null;     // { event, heading, extraCount }
 let toastTimer = null;
 let showProblemToast = false;
@@ -223,21 +230,26 @@ function renderNoteHtml() {
   return `<div class="note ${esc(activeNote.kind || '')}">${esc(activeNote.text)}</div>`;
 }
 
+function newBtnHtml() {
+  const icons = window.ICONS || {};
+  return `<button type="button" class="new-btn" data-new-thread="1" title="Start a new thread in T3 Code">${icons.plus || '+'}<span>New</span></button>`;
+}
+
 function renderBubbleHtml(view) {
   const multi = !!(snapshot && (snapshot.environments || []).length > 1);
   const machineOf = t => (multi && !t.isLocal ? t.envLabel : '');
 
   if (view.mode === 'loading') {
-    return `<div class="head">${esc(view.header)}</div>`;
+    return `<div class="head"><span class="head-title">${esc(view.header)}</span>${newBtnHtml()}</div>`;
   }
   if (view.mode === 'problem') {
     const pr = snapshot && snapshot.problem;
-    return `<div class="head">${esc(view.header)}</div><div class="d solo">${esc(pr ? pr.text : (snapshot && snapshot.error) || '')}</div><div class="more">${esc(view.footer)}</div>`;
+    return `<div class="head"><span class="head-title">${esc(view.header)}</span></div><div class="d solo">${esc(pr ? pr.text : (snapshot && snapshot.error) || '')}</div><div class="more">${esc(view.footer)}</div>`;
   }
   if (view.mode === 'toast' && view.toastEvent) {
     const e = view.toastEvent;
     const more = view.footer ? `<div class="more">${esc(view.footer)}</div>` : '';
-    return `<div class="head"><span class="mood ${esc(view.moodAnim)}"></span>${esc(view.header)}</div>${fullRowHtml(e.key, e.kind, e.title, e.detail, 'Click to open', e.envLabel, 'toast-row')}${more}${renderNoteHtml()}`;
+    return `<div class="head"><span class="mood ${esc(view.moodAnim)}"></span><span class="head-title">${esc(view.header)}</span></div>${fullRowHtml(e.key, e.kind, e.title, e.detail, 'Click to open', e.envLabel, 'toast-row')}${more}${renderNoteHtml()}`;
   }
   if (view.mode === 'pinned') {
     const toastBanner = view.toastEvent
@@ -247,11 +259,11 @@ function renderBubbleHtml(view) {
       .map(t => compactRowHtml(t.key || t.id, t.state, t.title, machineOf(t)))
       .join('');
     const more = view.footer ? `<div class="more">${esc(view.footer)}</div>` : '';
-    return `<div class="head"><span class="mood ${esc(view.moodAnim)}"></span>${esc(view.header)}</div>${toastBanner}${rows}${more}${renderNoteHtml()}`;
+    return `<div class="head"><span class="mood ${esc(view.moodAnim)}"></span><span class="head-title">${esc(view.header)}</span></div>${toastBanner}${rows}${more}${renderNoteHtml()}`;
   }
   if (view.mode === 'hover') {
     if (!view.pinnedRows.length && !view.doneRows.length) {
-      return `<div class="head"><span class="mood idle"></span>All caught up</div><div class="d solo">Nothing is running or waiting for you. Click me for the task list.</div>${renderNoteHtml()}`;
+      return `<div class="head"><span class="mood idle"></span><span class="head-title">All caught up</span>${newBtnHtml()}</div><div class="d solo">Nothing is running or waiting for you. Click me for the task list.</div>${renderNoteHtml()}`;
     }
     let sections = '';
     if (view.pinnedRows.length) {
@@ -271,7 +283,7 @@ function renderBubbleHtml(view) {
       sections += head + doneRows;
     }
     const more = view.footer ? `<div class="more">${esc(view.footer)}</div>` : '';
-    return `<div class="head"><span class="mood ${esc(view.moodAnim)}"></span>${esc(view.header)}</div><div class="rows-scroll">${sections}</div>${more}${renderNoteHtml()}`;
+    return `<div class="head"><span class="mood ${esc(view.moodAnim)}"></span><span class="head-title">${esc(view.header)}</span>${newBtnHtml()}</div><div class="rows-scroll">${sections}</div>${more}${renderNoteHtml()}`;
   }
   return '';
 }
@@ -302,6 +314,13 @@ function morph(cur, next) {
 
 let bubbleHtml = '';
 function syncBubble() {
+  if (composing) {
+    bubble.classList.remove('pinned', 'hover', 'hidden');
+    bubble.classList.add('composing');
+    positionBubble();
+    return;
+  }
+  bubble.classList.remove('composing');
   const view = BM.computeBubbleView({
     snapshot,
     mood,
@@ -324,6 +343,200 @@ function syncBubble() {
   }
   positionBubble();
   bubble.classList.remove('hidden');
+}
+
+// ---------- inline quick new-thread composer ----------
+function populateComposerProjects() {
+  const sel = document.getElementById('cmpProj');
+  if (!sel) return;
+  const multiEnv = new Set(composerProjects.map(p => p.envId)).size > 1;
+  const curVal = sel.value || composerSelected;
+  const opts = composerProjects.map(p => {
+    const label = multiEnv && !p.isLocal ? `${p.name} (${p.envLabel})` : p.name;
+    return `<option value="${esc(p.key)}">${esc(label)}</option>`;
+  });
+  opts.push('<option value="scratch">Scratch (new folder)</option>');
+  sel.innerHTML = opts.join('');
+  if (curVal && [...sel.options].some(o => o.value === curVal)) sel.value = curVal;
+  else if (composerProjects.length) sel.value = composerProjects[0].key;
+  else sel.value = 'scratch';
+  composerSelected = sel.value;
+}
+
+function updateComposerAuthUi() {
+  const auth = document.getElementById('cmpAuth');
+  if (auth) auth.hidden = !!composerActionsEnabled;
+  positionBubble();
+}
+
+function setComposerStatus(msg, isError = false) {
+  const hint = document.getElementById('cmpHint');
+  if (!hint) return;
+  hint.textContent = msg;
+  hint.classList.toggle('error', !!isError);
+}
+
+function closeComposer({ keepDraft = true } = {}) {
+  if (!composing) return;
+  const ta = document.getElementById('cmpPrompt');
+  if (ta) composerDraft = keepDraft ? ta.value : '';
+  const sel = document.getElementById('cmpProj');
+  if (sel && sel.value) composerSelected = sel.value;
+  composing = false;
+  composerSending = false;
+  bubbleHtml = '';
+  bubble.classList.remove('composing');
+  if (!sprite.matches(':hover') && !bubble.matches(':hover')) {
+    hovering = false;
+    window.pet.mouse(false);
+  }
+  syncBubble();
+}
+
+async function submitComposer({ openInT3 = false } = {}) {
+  if (!composing || composerSending) return;
+  const ta = document.getElementById('cmpPrompt');
+  const sel = document.getElementById('cmpProj');
+  const sendBtn = document.getElementById('cmpSend');
+  const openBtn = document.getElementById('cmpOpen');
+  const prompt = ta ? ta.value.trim() : '';
+  const pickedKey = sel ? sel.value : 'scratch';
+  const picked = composerProjects.find(p => p.key === pickedKey);
+  const scratch = pickedKey === 'scratch' || !picked;
+
+  composerSending = true;
+  if (sendBtn) sendBtn.disabled = true;
+  if (openBtn) openBtn.disabled = true;
+  if (ta) ta.disabled = true;
+  setComposerStatus(prompt ? 'Starting thread…' : 'Opening in T3…');
+
+  try {
+    const r = await window.pet.launchThread({
+      projectId: scratch ? '' : picked.projectId,
+      envId: scratch ? '' : picked.envId,
+      scratch,
+      prompt,
+      openInT3: openInT3 || !prompt,
+    });
+    if (r && r.ok) {
+      composerDraft = '';
+      closeComposer({ keepDraft: false });
+      react(prompt ? 'jumping' : 'waving', 1);
+      note(prompt ? `Started: ${r.title || 'New thread'}` : 'Opened new thread in T3', 'ok');
+      return;
+    }
+    if (r && r.needsActions) {
+      composerActionsEnabled = false;
+      updateComposerAuthUi();
+      setComposerStatus('Enable Thread actions above first.', true);
+    } else {
+      setComposerStatus((r && r.error) || 'Could not start thread.', true);
+    }
+  } catch (err) {
+    setComposerStatus((err && err.message) || 'Could not start thread.', true);
+  } finally {
+    composerSending = false;
+    if (composing) {
+      if (sendBtn) sendBtn.disabled = false;
+      if (openBtn) openBtn.disabled = false;
+      if (ta) { ta.disabled = false; ta.focus(); }
+    }
+  }
+}
+
+async function openComposer() {
+  clearTimeout(hoverLeaveTimer);
+  composing = true;
+  composerSending = false;
+  bubbleHtml = '';
+  window.pet.mouse(true);
+  window.pet.focusSelf();
+
+  const icons = window.ICONS || {};
+  bubble.classList.remove('pinned', 'hover', 'hidden');
+  bubble.classList.add('composing');
+  bubble.innerHTML = `
+    <div class="head">
+      <span class="head-title">New thread</span>
+      <button type="button" class="close-btn" id="cmpClose" title="Cancel (Esc)">${icons.close || '×'}</button>
+    </div>
+    <div class="cmp">
+      <select class="cmp-select" id="cmpProj" aria-label="Project"></select>
+      <textarea class="cmp-prompt" id="cmpPrompt" rows="3" placeholder="Ask T3 Code… (Enter to start)"></textarea>
+      <div class="cmp-auth" id="cmpAuth" hidden>
+        <span>Needs Thread actions sign-in</span>
+        <button type="button" id="cmpEnable">Enable</button>
+      </div>
+      <div class="cmp-foot">
+        <span class="cmp-hint" id="cmpHint">Shift+↵ newline</span>
+        <div class="cmp-actions">
+          <button type="button" class="cmp-btn icon" id="cmpOpen" title="Start &amp; open in T3 Code">${icons.external || '↗'}</button>
+          <button type="button" class="cmp-btn primary" id="cmpSend">Start ↵</button>
+        </div>
+      </div>
+    </div>`;
+
+  populateComposerProjects();
+  updateComposerAuthUi();
+  const ta = document.getElementById('cmpPrompt');
+  const sel = document.getElementById('cmpProj');
+  ta.value = composerDraft;
+  ta.addEventListener('input', () => { composerDraft = ta.value; });
+  sel.addEventListener('change', () => { composerSelected = sel.value; ta.focus(); });
+  ta.addEventListener('keydown', e => {
+    if (e.key === 'Escape') { e.preventDefault(); closeComposer({ keepDraft: true }); return; }
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      submitComposer({ openInT3: e.metaKey || e.ctrlKey });
+    }
+  });
+  document.getElementById('cmpClose').addEventListener('click', e => { e.stopPropagation(); closeComposer({ keepDraft: true }); });
+  document.getElementById('cmpSend').addEventListener('click', e => { e.stopPropagation(); submitComposer({ openInT3: false }); });
+  document.getElementById('cmpOpen').addEventListener('click', e => { e.stopPropagation(); submitComposer({ openInT3: true }); });
+  document.getElementById('cmpEnable').addEventListener('click', async e => {
+    e.stopPropagation();
+    const btn = e.currentTarget;
+    composerEnabling = true;
+    btn.disabled = true;
+    btn.textContent = 'Enabling…';
+    try {
+      const r = await window.pet.enableActions();
+      if (!composing) return;
+      if (r && r.ok) {
+        composerActionsEnabled = true;
+        updateComposerAuthUi();
+        setComposerStatus('Ready — press Enter to start');
+      } else {
+        setComposerStatus((r && r.error) || 'Sign-in cancelled.', true);
+      }
+    } finally {
+      composerEnabling = false;
+      btn.disabled = false;
+      btn.textContent = 'Enable';
+      if (composing) {
+        window.pet.focusSelf();
+        ta.focus();
+      }
+    }
+  });
+
+  positionBubble();
+  ta.focus();
+  ta.setSelectionRange(ta.value.length, ta.value.length);
+
+  try {
+    const info = await window.pet.launchProjects();
+    if (!composing || !info) return;
+    if (Array.isArray(info.projects)) composerProjects = info.projects;
+    if (!composerSelected && info.lastProject) composerSelected = info.lastProject;
+    composerActionsEnabled = info.actionsEnabled !== false;
+    populateComposerProjects();
+    updateComposerAuthUi();
+  } catch {}
+}
+
+if (typeof window.pet.onCompose === 'function') {
+  window.pet.onCompose(() => openComposer());
 }
 
 // ---------- placement: where the pet sits in its window, and where the bubble fits ----------
@@ -415,6 +628,7 @@ function onTasks(p) {
 function onEnterInteractive() {
   clearTimeout(hoverLeaveTimer);
   window.pet.mouse(true);
+  if (composing) return;
   if (!hovering) {
     hovering = true;
     syncBubble();
@@ -423,9 +637,10 @@ function onEnterInteractive() {
 function onLeaveInteractive() {
   if (drag) return;
   window.pet.mouse(false);
+  if (composing) return;
   clearTimeout(hoverLeaveTimer);
   hoverLeaveTimer = setTimeout(() => {
-    if (drag) return;
+    if (drag || composing) return;
     if (sprite.matches(':hover') || bubble.matches(':hover')) return;
     hovering = false;
     syncBubble();
@@ -435,8 +650,18 @@ for (const el of [sprite, bubble]) {
   el.addEventListener('mouseenter', onEnterInteractive);
   el.addEventListener('mouseleave', onLeaveInteractive);
 }
+window.addEventListener('keydown', e => {
+  if (composing && e.key === 'Escape') {
+    e.preventDefault();
+    closeComposer({ keepDraft: true });
+  }
+});
 window.addEventListener('blur', () => {
   if (drag) return;
+  if (composing) {
+    if (!composerSending && !composerEnabling) closeComposer({ keepDraft: true });
+    return;
+  }
   clearTimeout(hoverLeaveTimer);
   hovering = false;
   window.pet.mouse(false);
@@ -497,6 +722,8 @@ sprite.addEventListener('pointerup', e => {
     override = null;
     restart();
     window.pet.dragEnd();
+  } else if (composing) {
+    closeComposer({ keepDraft: true });
   } else {
     window.pet.click();
   }
@@ -515,6 +742,12 @@ function note(text, kind) {
 }
 
 bubble.addEventListener('click', async e => {
+  if (composing) return;
+  if (e.target.closest('[data-new-thread]')) {
+    e.stopPropagation();
+    openComposer();
+    return;
+  }
   const btn = e.target.closest('[data-act]');
   const row = e.target.closest('[data-thread]');
   if (btn && row) {

@@ -77,6 +77,27 @@ html, body {
   padding: 1px 4px 6px; margin-bottom: 4px;
   border-bottom: 1px solid var(--bubble-divider);
 }
+#bubble .head-title { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#bubble .new-btn {
+  flex: 0 0 auto;
+  display: inline-flex; align-items: center; gap: 3px;
+  padding: 2px 7px 2px 5px; border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent) 36%, transparent);
+  background: var(--accent-soft); color: var(--accent);
+  font: inherit; font-size: 10.5px; font-weight: 650; line-height: 1.3;
+  cursor: pointer; transition: background-color .12s, color .12s, border-color .12s;
+}
+#bubble .new-btn:hover {
+  background: var(--accent); color: var(--accent-fg, #ffffff); border-color: var(--accent);
+}
+#bubble .new-btn svg { width: 11px; height: 11px; }
+#bubble .close-btn {
+  flex: 0 0 auto; width: 22px; height: 22px; border-radius: 7px;
+  display: grid; place-items: center; border: 0;
+  background: transparent; color: var(--bubble-muted); cursor: pointer;
+}
+#bubble .close-btn:hover { background: var(--hover); color: var(--bubble-fg); }
+#bubble .close-btn svg { width: 13px; height: 13px; }
 #bubble .mood { width: 8px; height: 8px; border-radius: 50%; background: var(--idle); flex: 0 0 8px; }
 #bubble .mood.waiting { background: var(--need); box-shadow: 0 0 0 3px var(--need-soft); animation: pulse 1.6s infinite; }
 #bubble .mood.failed { background: var(--fail); box-shadow: 0 0 0 3px var(--fail-soft); }
@@ -222,3 +243,62 @@ html, body {
 #bubble .note { margin: 5px 5px 1px; font-size: 11px; color: var(--bubble-muted); }
 #bubble .note.ok { color: var(--done); }
 #bubble .note.error { color: var(--fail); }
+
+/* inline quick new-thread composer inside pet bubble */
+#bubble.composing { cursor: default; padding: 9px 10px 9px; }
+#bubble .cmp { display: flex; flex-direction: column; gap: 7px; }
+#bubble .cmp-select {
+  width: 100%; box-sizing: border-box;
+  padding: 5px 8px; border-radius: 8px;
+  border: 1px solid var(--bubble-border);
+  background: var(--qa-bg); color: var(--bubble-fg);
+  font: inherit; font-size: 11.5px; font-weight: 550; outline: none;
+}
+#bubble .cmp-select:focus { border-color: var(--accent); }
+#bubble .cmp-prompt {
+  width: 100%; box-sizing: border-box; resize: none;
+  padding: 7px 8px; border-radius: 9px;
+  border: 1px solid var(--bubble-border);
+  background: var(--qa-bg); color: var(--bubble-fg);
+  font: inherit; font-size: 12px; line-height: 1.4; outline: none;
+  user-select: text;
+}
+#bubble .cmp-prompt::placeholder { color: var(--bubble-muted); }
+#bubble .cmp-prompt:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+#bubble .cmp-auth {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 6px 8px; border-radius: 8px;
+  background: var(--need-soft); color: var(--bubble-fg);
+  border: 1px solid color-mix(in srgb, var(--need) 38%, transparent);
+  font-size: 11px;
+}
+#bubble .cmp-auth button {
+  flex: 0 0 auto; border: 0; border-radius: 6px; padding: 3px 8px;
+  background: var(--need); color: var(--need-fg, #1d1300);
+  font: inherit; font-size: 11px; font-weight: 700; cursor: pointer;
+}
+#bubble .cmp-auth button:disabled { opacity: .6; cursor: default; }
+#bubble .cmp-foot {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+}
+#bubble .cmp-hint {
+  font-size: 10.5px; color: var(--bubble-muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0;
+}
+#bubble .cmp-hint.error { color: var(--fail); }
+#bubble .cmp-actions { display: flex; align-items: center; gap: 5px; flex: 0 0 auto; }
+#bubble .cmp-btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+  height: 26px; padding: 0 9px; border-radius: 8px; border: 1px solid var(--bubble-border);
+  background: var(--hover); color: var(--bubble-fg);
+  font: inherit; font-size: 11.5px; font-weight: 600; cursor: pointer;
+}
+#bubble .cmp-btn:hover { border-color: var(--accent); }
+#bubble .cmp-btn.icon { width: 26px; padding: 0; color: var(--bubble-muted); }
+#bubble .cmp-btn.icon:hover { color: var(--bubble-fg); }
+#bubble .cmp-btn.icon svg { width: 13px; height: 13px; }
+#bubble .cmp-btn.primary {
+  background: var(--accent); color: var(--accent-fg, #ffffff); border-color: transparent;
+}
+#bubble .cmp-btn.primary:hover { filter: brightness(1.08); }
+#bubble .cmp-btn:disabled { opacity: .55; cursor: default; filter: none; }
