@@ -1018,7 +1018,7 @@ function testWatcher() {
       db.prepare('insert into orchestration_v2_projection_runs values (?,?,?,?,?,?)')
         .run('r-cqd-14', 'cancelled-queue-done', 14, 'cancelled', iso(-3), iso(-3));
 
-      const snap = readSnapshot({ dbPath, lookbackHours: 72 });
+      const snap = readSnapshot({ dbPath, lookbackHours: 72, serverAlive: true });
       assert.strictEqual(snap.ok, true, snap.error);
       const stateOf = id => (snap.threads.find(t => t.id === id) || {}).state;
       assert.strictEqual(stateOf('null-payload'), 'done', 'NULL payload_json must not crash readSnapshot');
