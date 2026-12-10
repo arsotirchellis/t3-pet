@@ -210,9 +210,9 @@ function react(state, loops = 1) {
 }
 
 // ---------- bubble ----------
-const LABEL = { waiting: 'Needs your decision', 'needs-reply': 'Asking you', failed: 'Failed', running: 'Working', stale: 'Stalled (T3 not running)', done: 'Finished', stopped: 'Stopped', idle: 'Quiet' };
-const EVENT_HEAD = { waiting: 'Needs your decision', 'needs-reply': 'A task is asking you', failed: 'Something failed', done: 'A task finished' };
-const QUICK = new Set(['done', 'stopped', 'failed', 'needs-reply', 'running', 'stale', 'waiting']);
+const LABEL = { waiting: 'Needs your decision', 'needs-reply': 'Asking you', failed: 'Failed', limited: 'Usage limit reached', running: 'Working', stale: 'Stalled (T3 not running)', done: 'Finished', stopped: 'Stopped', idle: 'Quiet' };
+const EVENT_HEAD = { waiting: 'Needs your decision', 'needs-reply': 'A task is asking you', failed: 'Something failed', limited: 'Usage limit reached', done: 'A task finished' };
+const QUICK = new Set(['done', 'stopped', 'failed', 'limited', 'needs-reply', 'running', 'stale', 'waiting']);
 
 function esc(s) {
   return String(s || '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -695,8 +695,10 @@ function updateBadge() {
   const c = (snapshot && snapshot.counts) || {};
   const need = (c.waiting || 0) + (c['needs-reply'] || 0);
   const fail = c.failed || 0;
+  const lim = c.limited || 0;
   if (need) { badge.textContent = need; badge.className = ''; }
   else if (fail) { badge.textContent = '!'; badge.className = 'failed'; }
+  else if (lim) { badge.textContent = '!'; badge.className = ''; }
   else badge.className = 'hidden';
 }
 
@@ -728,7 +730,7 @@ function onTasks(p) {
     const e = p.events[0];
     setToast(e, p.events.length - 1, 8000);
     if (e.kind === 'done') react('jumping', 1);
-    else if (e.kind === 'waiting' || e.kind === 'needs-reply') react('waving', 1);
+    else if (e.kind === 'waiting' || e.kind === 'needs-reply' || e.kind === 'limited') react('waving', 1);
     else if (e.kind === 'failed') react('failed', 1);
   } else if (newProblem) {
     showProblemToast = true;

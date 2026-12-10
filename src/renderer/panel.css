@@ -124,7 +124,7 @@ main::-webkit-scrollbar-thumb { background: var(--surface3); border-radius: 8px;
   width: 30px; height: 30px; border-radius: 10px; display: grid; place-items: center;
   background: var(--surface2); color: var(--muted);
 }
-.task.waiting .ic, .task.needs-reply .ic { background: var(--need-soft); color: var(--need); }
+.task.waiting .ic, .task.needs-reply .ic, .task.limited .ic { background: var(--need-soft); color: var(--need); }
 .task.running .ic, .task.stale .ic { background: var(--run-soft); color: var(--run); }
 .task.done .ic { background: var(--done-soft); color: var(--done); }
 .task.failed .ic { background: var(--fail-soft); color: var(--fail); }

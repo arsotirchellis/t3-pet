@@ -63,7 +63,10 @@ function deriveState(t, x = {}) {
   if (unseen && doneAtTs < now - 24 * 3600e3) unseen = false;
   const detail = x.lastText ? watcher.needLine(x.lastText) : '';
   if (!unseen) return { state: 'idle', detail };
-  if (t.status === 'failed') return { state: 'failed', detail: detail || 'The run failed.' };
+  if (t.status === 'failed') {
+    if (x.limited) return { state: 'limited', detail: x.errorText || 'Usage limit reached.' };
+    return { state: 'failed', detail: x.errorText || detail || 'The run failed.' };
+  }
   if (t.status !== 'completed') return { state: 'stopped', detail };
   if (x.lastText && watcher.looksLikeQuestion(x.lastText)) return { state: 'needs-reply', detail };
   return { state: 'done', detail };
@@ -334,7 +337,7 @@ class TaskSource {
     const key = t.key;
     const c = this.reads.get(key);
     if (isReadFresh(c, t)) return c;
-    const view = (t.status === 'waiting' || (c && (c.pendingRequestCount || 0) > 0)) ? 'activity' : 'messages';
+    const view = (t.status === 'waiting' || t.status === 'failed' || (c && (c.pendingRequestCount || 0) > 0)) ? 'activity' : 'messages';
     const r = await this.client.call('t3_thread_read', {
       ...(t.isLocal ? {} : { environmentId: t.envId }),
       threadId: t.id, view, beforePosition: 1e9, limit: view === 'activity' ? 8 : 4, maxCharsPerItem: 1500,
@@ -366,12 +369,30 @@ class TaskSource {
         if (cmdLine) rawReqText = `Approve: ${cmdLine}`;
       }
     }
+    let limited = false;
+    let errorText = '';
+    if (t.status === 'failed') {
+      const errItem = [...reqList].reverse().find(i => i.type === 'error' && i.status === 'failed' && (!t.runId || !i.runId || i.runId === t.runId))
+        || [...reqList].reverse().find(i => i.type === 'error' && i.status === 'failed');
+      if (errItem) {
+        const failure = errItem.failure && typeof errItem.failure === 'object' ? errItem.failure : {};
+        limited = watcher.isUsageLimitError({
+          failureClass: failure.class,
+          failureCode: failure.code,
+          title: errItem.title,
+          text: errItem.text || failure.message,
+        });
+        errorText = watcher.clip(errItem.text || failure.message || errItem.title || '', 160);
+      }
+    }
     const run = (r.recentRuns || [])[0];
     const out = {
       runId: t.runId, status: t.status, updatedAt: t.updatedAt, at: Date.now(),
       lastText: lastAssistant ? lastAssistant.text : (c && c.lastText) || '',
       pendingRequestCount,
       requestText: rawReqText ? watcher.clip(rawReqText, 160) : '',
+      limited,
+      errorText,
       completedAt: run && run.completedAt,
     };
     this.reads.set(key, out);
@@ -681,7 +702,7 @@ class TaskSource {
         completedAt: t.completedAt || null,
       });
     }
-    const rank = { waiting: 0, 'needs-reply': 1, failed: 2, running: 3, stale: 4, done: 5, stopped: 6, idle: 7 };
+    const rank = { waiting: 0, 'needs-reply': 1, failed: 2, limited: 3, running: 4, stale: 5, done: 6, stopped: 7, idle: 8 };
     out.sort((a, b) => (rank[a.state] - rank[b.state]) || (watcher.parseTs(b.updatedAt) - watcher.parseTs(a.updatedAt)));
     // Lists for Settings > Muted: every schedule, and every project that has recent threads or a schedule.
     const envLabel = id => (environments.find(e => e.id === id) || {}).label || id;
@@ -743,7 +764,7 @@ class TaskSource {
       }
     }
     if (snap.ok) {
-      const rank = { waiting: 0, 'needs-reply': 1, failed: 2, running: 3, stale: 4, done: 5, stopped: 6, idle: 7 };
+      const rank = { waiting: 0, 'needs-reply': 1, failed: 2, limited: 3, running: 4, stale: 5, done: 6, stopped: 7, idle: 8 };
       snap.threads.sort((a, b) => (rank[a.state] - rank[b.state]) || (watcher.parseTs(b.updatedAt) - watcher.parseTs(a.updatedAt)));
       snap.counts = countStates(snap.threads);
     }

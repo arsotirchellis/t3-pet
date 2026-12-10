@@ -1018,6 +1018,30 @@ function testWatcher() {
       db.prepare('insert into orchestration_v2_projection_runs values (?,?,?,?,?,?)')
         .run('r-cqd-14', 'cancelled-queue-done', 14, 'cancelled', iso(-3), iso(-3));
 
+      // Usage-limited run (status='failed' + error item with failure.class='usage_limit') -> MUST map to 'limited'
+      db.prepare('insert into orchestration_v2_projection_threads values (?,?,?,?,null,null,?)')
+        .run('usage-limited', 'p1', 'Quota Thread', iso(-1), JSON.stringify({ lastVisitedAt: iso(-5) }));
+      db.prepare('insert into orchestration_v2_projection_runs values (?,?,?,?,?,?)')
+        .run('r-lim', 'usage-limited', 1, 'failed', iso(-3), iso(-1));
+      db.prepare('insert into orchestration_v2_projection_turn_items values (?,?,?,?,?,?)')
+        .run('ti-lim', 'usage-limited', 'error', 'failed', iso(-1), JSON.stringify({
+          runId: 'r-lim',
+          title: 'Usage limit reached',
+          failure: { class: 'usage_limit', code: 'subscription_sharing_usage_limit_exceeded', message: 'Your ChatGPT usage limit was reached.' },
+        }));
+
+      // Real failure (status='failed' + ordinary error) -> stays 'failed'
+      db.prepare('insert into orchestration_v2_projection_threads values (?,?,?,?,null,null,?)')
+        .run('real-failed', 'p1', 'Crash Thread', iso(-1), JSON.stringify({ lastVisitedAt: iso(-5) }));
+      db.prepare('insert into orchestration_v2_projection_runs values (?,?,?,?,?,?)')
+        .run('r-fail', 'real-failed', 1, 'failed', iso(-3), iso(-1));
+      db.prepare('insert into orchestration_v2_projection_turn_items values (?,?,?,?,?,?)')
+        .run('ti-fail', 'real-failed', 'error', 'failed', iso(-1), JSON.stringify({
+          runId: 'r-fail',
+          title: 'Process exited',
+          failure: { class: 'runtime_error', message: 'Command exited with code 1' },
+        }));
+
       const snap = readSnapshot({ dbPath, lookbackHours: 72, serverAlive: true });
       assert.strictEqual(snap.ok, true, snap.error);
       const stateOf = id => (snap.threads.find(t => t.id === id) || {}).state;
@@ -1029,6 +1053,10 @@ function testWatcher() {
       assert.strictEqual(stateOf('stopped-rb'), 'stopped', 'rolled_back unseen run maps to stopped');
       assert.strictEqual(stateOf('cancelled-queue-active'), 'running', 'cancelled higher-ordinal queued run must not hide an active run');
       assert.strictEqual(stateOf('cancelled-queue-done'), 'done', 'cancelled higher-ordinal queued run completed earlier must not hide a later completed run');
+      assert.strictEqual(stateOf('usage-limited'), 'limited', 'usage_limit error must classify as limited rather than failed');
+      assert.strictEqual(stateOf('real-failed'), 'failed', 'ordinary runtime error must remain failed');
+      assert.strictEqual(watcher.petMood({ ok: true, counts: { limited: 2 } }).anim, 'waiting');
+      assert.strictEqual(watcher.petMood({ ok: true, counts: { limited: 2 } }).label, '2 limited');
 
       // Scoped readLocalVisits(dbPath, threadIds)
       const emptyVisits = readLocalVisits(dbPath, []);
@@ -1166,6 +1194,34 @@ async function testTasks() {
     assert.strictEqual(rr2.pendingRequestCount, 1);
     assert.strictEqual(rr2.requestText, 'Approve: gh release edit v0.4.0');
     assert.deepStrictEqual(runningCalls, ['messages', 'messages', 'activity']);
+
+    // Failed thread reads activity view and distinguishes usage limit from genuine failure
+    let failViews = [];
+    const failClient = {
+      async call(tool, args) {
+        assert.strictEqual(tool, 't3_thread_read');
+        failViews.push(args.view);
+        if (args.threadId === 'lim-1') {
+          return {
+            thread: { pendingRequestCount: 0 },
+            items: [{ type: 'error', status: 'failed', runId: 'r-lim', title: 'Usage limit reached', text: 'Your ChatGPT usage limit was reached.' }],
+            recentRuns: [],
+          };
+        }
+        return {
+          thread: { pendingRequestCount: 0 },
+          items: [{ type: 'error', status: 'failed', runId: 'r-err', title: 'Tool error', text: 'ENOENT: file not found' }],
+          recentRuns: [],
+        };
+      },
+    };
+    const fts = new TaskSource({ client: failClient, getSettings: () => ({}) });
+    const limRead = await fts.readThread({ key: 'm/lim-1', id: 'lim-1', envId: 'm', isLocal: true, runId: 'r-lim', status: 'failed', updatedAt: nowIso(-1) });
+    assert.strictEqual(limRead.limited, true);
+    assert.ok(limRead.errorText.includes('usage limit'));
+    const errRead = await fts.readThread({ key: 'm/err-1', id: 'err-1', envId: 'm', isLocal: true, runId: 'r-err', status: 'failed', updatedAt: nowIso(-1) });
+    assert.strictEqual(errRead.limited, false);
+    assert.deepStrictEqual(failViews, ['activity', 'activity']);
   }
 
   // 8b. Remote backoff on repeated failures + cached project names offline + scheduleList failure preserves scheduleOf
@@ -1793,6 +1849,18 @@ function testBubbleModel() {
     assert.strictEqual(view.mode, 'pinned');
     assert.strictEqual(view.toastEvent.key, 'local/d1');
     assert.deepStrictEqual(view.pinnedRows.map(t => t.id), ['r1']);
+  }
+
+  // 10f. Usage-limited threads stay pinned with Limited tag & header separate from failed
+  {
+    const s = snap([mk('l1', 'limited'), mk('l2', 'limited'), mk('d1', 'done')]);
+    const pinned = BM.computeBubbleView({ snapshot: s, mood: { anim: 'waiting', label: '2 limited' }, hovering: false });
+    assert.strictEqual(pinned.visible, true);
+    assert.strictEqual(pinned.mode, 'pinned');
+    assert.strictEqual(pinned.header, '2 limited');
+    assert.strictEqual(BM.SHORT_TAG.limited, 'Limited');
+    assert.deepStrictEqual(pinned.pinnedRows.map(t => t.id), ['l1', 'l2']);
+    assert.strictEqual(pinned.footer, '1 done · hover for all');
   }
 
   console.log('bubble-model checks passed');

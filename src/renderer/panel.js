@@ -114,7 +114,7 @@ window.pet.onTab(showTab);
 showTab(params.get('tab') || 'tasks');
 
 // ---------- tasks ----------
-const LABEL = { waiting: 'Needs your decision', 'needs-reply': 'Asking you', failed: 'Failed', running: 'Working', stale: 'Stalled', done: 'Finished', stopped: 'Stopped', idle: 'Quiet' };
+const LABEL = { waiting: 'Needs your decision', 'needs-reply': 'Asking you', failed: 'Failed', limited: 'Usage limit reached', running: 'Working', stale: 'Stalled', done: 'Finished', stopped: 'Stopped', idle: 'Quiet' };
 const VALID_STATES = new Set(Object.keys(LABEL));
 function safeState(state) {
   return typeof state === 'string' && VALID_STATES.has(state) ? state : 'idle';
@@ -122,10 +122,11 @@ function safeState(state) {
 const GROUPS = [
   { name: 'Needs you', states: ['waiting', 'needs-reply'], chip: 'need' },
   { name: 'Failed', states: ['failed'], chip: 'fail' },
+  { name: 'Limited', states: ['limited'], chip: 'need' },
   { name: 'Working', states: ['running', 'stale'], chip: 'run' },
   { name: 'Finished', states: ['done', 'stopped'], chip: 'done' },
 ];
-const STATE_ICON = { waiting: 'hand', 'needs-reply': 'question', failed: 'x', running: 'bolt', stale: 'alert', done: 'checkCircle', stopped: 'stop', idle: 'dot' };
+const STATE_ICON = { waiting: 'hand', 'needs-reply': 'question', failed: 'x', limited: 'alert', running: 'bolt', stale: 'alert', done: 'checkCircle', stopped: 'stop', idle: 'dot' };
 let filter = null;
 let last = null;
 let actionsHint = false;
@@ -154,7 +155,7 @@ function taskParts(t, multiEnv) {
   const st = safeState(t.state);
   const machine = multiEnv ? `<span class="machine">${ico('monitor')}${esc(t.isLocal ? THIS_MACHINE : t.envLabel)}</span>` : '';
   // Only offer what T3 accepts for this state: a running thread has no finished run to settle or mark unread.
-  const finished = ['done', 'stopped', 'failed', 'needs-reply', 'idle'].includes(st);
+  const finished = ['done', 'stopped', 'failed', 'limited', 'needs-reply', 'idle'].includes(st);
   const canMute = !!(t.muted || t.scheduleKey || t.projectKey);
   const acts = [
     ['open', 'external', 'Open in T3'],

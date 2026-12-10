@@ -96,6 +96,7 @@ assert.strictEqual(S(T({ isLocal: true }), { visitedAt: iso(-10) }), 'done', 'lo
 assert.strictEqual(S(T(), { dismissedRunId: 'r1' }), 'idle', 'dismissed in the pet');
 assert.strictEqual(S(T({ runId: 'r2' }), { dismissedRunId: 'r1' }), 'done', 'a new run brings it back');
 assert.strictEqual(S(T({ status: 'failed' })), 'failed');
+assert.strictEqual(S(T({ status: 'failed' }), { limited: true, errorText: 'Usage limit reached' }), 'limited');
 assert.strictEqual(S(T({ status: 'interrupted' })), 'stopped');
 const keyed = (k, state, runId) => ({ key: k, id: k.split('/')[1], state, runId, title: k });
 assert.deepStrictEqual(

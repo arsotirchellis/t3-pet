@@ -101,6 +101,19 @@ function isChildThread(id, payload) {
   return !!(lin && lin.parentThreadId && lin.relationshipToParent !== 'fork');
 }
 
+const LIMIT_CLASSES = new Set(['usage_limit', 'rate_limit', 'quota_limit', 'quota_exceeded', 'plan_limit']);
+const LIMIT_TEXT_RE = /\b(usage limit|rate limit|quota (?:exceeded|reached|limit)|limit reached|too many requests|credit balance|usage allowance|available allowance)\b/i;
+
+/** True when a terminal run error is a provider usage/rate/quota limit (shown as amber "Limited" in T3 Code). */
+function isUsageLimitError({ failureClass = '', failureCode = '', title = '', text = '' } = {}) {
+  const cls = String(failureClass || '').trim().toLowerCase();
+  if (cls && LIMIT_CLASSES.has(cls)) return true;
+  const code = String(failureCode || '').trim();
+  if (code && /usage_limit|rate_limit|quota/i.test(code)) return true;
+  const combined = `${title || ''}\n${text || ''}`;
+  return LIMIT_TEXT_RE.test(combined);
+}
+
 /**
  * Returns { ok, error?, busy?, serverAlive, threads: [...], counts }
  * Each thread: { id, title, project, state, detail, steps, updatedAt, runId, status, runStatus, completedAt }
@@ -169,6 +182,28 @@ function readSnapshot({ dbPath = DEFAULT_DB, lookbackHours = 72, serverAlive: se
       addPending(it.thread_id, clip(p.prompt || p.title || fallback, 160), parseTs(it.updated_at));
     }
 
+    // Latest terminal error item per thread (used to distinguish provider usage limits from real failures).
+    const lastErrors = new Map();
+    for (const errRow of db.prepare(`
+      select thread_id, payload_json
+      from (
+        select thread_id, payload_json,
+               row_number() over (partition by thread_id order by updated_at desc) as rn
+        from orchestration_v2_projection_turn_items
+        where type = 'error' and status = 'failed'
+      )
+      where rn = 1`).all()) {
+      const ep = safeJsonObject(errRow.payload_json);
+      const failure = ep && typeof ep.failure === 'object' && ep.failure ? ep.failure : {};
+      lastErrors.set(errRow.thread_id, {
+        runId: ep.runId || null,
+        title: typeof ep.title === 'string' ? ep.title : '',
+        message: typeof failure.message === 'string' ? failure.message : (typeof ep.text === 'string' ? ep.text : ''),
+        failureClass: typeof failure.class === 'string' ? failure.class : '',
+        failureCode: typeof failure.code === 'string' ? failure.code : '',
+      });
+    }
+
     const threadRows = db.prepare(`select thread_id, title, project_id, updated_at, payload_json
       from orchestration_v2_projection_threads
       where deleted_at is null and archived_at is null`).all();
@@ -220,7 +255,15 @@ function readSnapshot({ dbPath = DEFAULT_DB, lookbackHours = 72, serverAlive: se
       } else if (run && RUN_ACTIVE.has(run.status)) {
         state = serverAlive ? 'running' : 'stale';
       } else if (run && run.status === 'failed' && unseen) {
-        state = 'failed';
+        const err = lastErrors.get(row.thread_id);
+        const matchesRun = !!(err && (!err.runId || err.runId === run.run_id));
+        if (matchesRun && isUsageLimitError({ failureClass: err.failureClass, failureCode: err.failureCode, title: err.title, text: err.message })) {
+          state = 'limited';
+          detail = clip(err.message || err.title || 'Usage limit reached.', 140);
+        } else {
+          state = 'failed';
+          if (matchesRun && (err.message || err.title)) detail = clip(err.message || err.title, 140);
+        }
       } else if (run && run.status === 'completed' && unseen) {
         state = 'done';
       } else if (run && (run.status === 'interrupted' || run.status === 'cancelled' || run.status === 'canceled' || run.status === 'rolled_back') && unseen) {
@@ -262,7 +305,7 @@ function readSnapshot({ dbPath = DEFAULT_DB, lookbackHours = 72, serverAlive: se
       });
     }
 
-    const rank = { waiting: 0, 'needs-reply': 1, failed: 2, running: 3, stale: 4, done: 5, stopped: 6, idle: 7 };
+    const rank = { waiting: 0, 'needs-reply': 1, failed: 2, limited: 3, running: 4, stale: 5, done: 6, stopped: 7, idle: 8 };
     threads.sort((a, b) => (rank[a.state] - rank[b.state]) || (parseTs(b.updatedAt) - parseTs(a.updatedAt)));
     const counts = {};
     for (const t of threads) counts[t.state] = (counts[t.state] || 0) + 1;
@@ -345,6 +388,7 @@ function diffSnapshots(prev, next) {
     if (t.state === 'waiting' && (was !== 'waiting' || newRun)) events.push({ kind: 'waiting', thread: t });
     else if (t.state === 'needs-reply' && (was !== 'needs-reply' || newRun)) events.push({ kind: 'needs-reply', thread: t });
     else if (t.state === 'failed' && (was !== 'failed' || newRun)) events.push({ kind: 'failed', thread: t });
+    else if (t.state === 'limited' && (was !== 'limited' || newRun)) events.push({ kind: 'limited', thread: t });
     else if (t.state === 'done' && (was === 'running' || was === 'waiting' || was === 'stale' || newRun)) events.push({ kind: 'done', thread: t });
   }
   return events;
@@ -360,9 +404,10 @@ function petMood(snapshot) {
   const need = (c.waiting || 0) + (c['needs-reply'] || 0);
   if (need) return { anim: 'waiting', label: `${need} need${need === 1 ? 's' : ''} you` };
   if (c.failed) return { anim: 'failed', label: `${c.failed} failed` };
+  if (c.limited) return { anim: 'waiting', label: `${c.limited} limited` };
   if (c.running) return { anim: 'running', label: `${c.running} running` };
   if (c.done) return { anim: 'review', label: `${c.done} finished` };
   return { anim: 'idle', label: 'All quiet' };
 }
 
-module.exports = { isChildThread, readSnapshot, readLocalVisits, diffSnapshots, petMood, needLine, looksLikeQuestion, clip, lastParagraph, parseTs, safeJsonObject, DEFAULT_DB, T3_DIR };
+module.exports = { isChildThread, isUsageLimitError, readSnapshot, readLocalVisits, diffSnapshots, petMood, needLine, looksLikeQuestion, clip, lastParagraph, parseTs, safeJsonObject, DEFAULT_DB, T3_DIR };

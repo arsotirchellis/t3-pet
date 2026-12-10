@@ -7,10 +7,10 @@
   if (typeof module === 'object' && module.exports) module.exports = api;
   else root.BubbleModel = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this, () => {
-  const PINNED_STATES = new Set(['waiting', 'needs-reply', 'failed', 'running', 'stale']);
+  const PINNED_STATES = new Set(['waiting', 'needs-reply', 'failed', 'limited', 'running', 'stale']);
   const DONE_STATES = new Set(['done', 'stopped']);
-  const VALID_STATES = new Set(['waiting', 'needs-reply', 'failed', 'running', 'stale', 'done', 'stopped', 'idle']);
-  const STATE_RANK = { waiting: 0, 'needs-reply': 1, failed: 2, running: 3, stale: 4, done: 5, stopped: 6, idle: 7 };
+  const VALID_STATES = new Set(['waiting', 'needs-reply', 'failed', 'limited', 'running', 'stale', 'done', 'stopped', 'idle']);
+  const STATE_RANK = { waiting: 0, 'needs-reply': 1, failed: 2, limited: 3, running: 4, stale: 5, done: 6, stopped: 7, idle: 8 };
 
   const MAX_PINNED_ROWS = 5;
   const MAX_HOVER_PINNED = 6;
@@ -20,6 +20,7 @@
     waiting: 'Approval',
     'needs-reply': 'Reply',
     failed: 'Failed',
+    limited: 'Limited',
     running: 'Working',
     stale: 'Stalled',
     done: 'Done',
@@ -52,16 +53,19 @@
   function buildHeaderLabel(pinned, done, mood) {
     let need = 0;
     let fail = 0;
+    let limited = 0;
     let working = 0;
     for (const t of pinned) {
       const st = safeState(t.state);
       if (st === 'waiting' || st === 'needs-reply') need++;
       else if (st === 'failed') fail++;
+      else if (st === 'limited') limited++;
       else if (st === 'running' || st === 'stale') working++;
     }
     const parts = [];
     if (need) parts.push(`${need} need${need === 1 ? 's' : ''} you`);
     if (fail) parts.push(`${fail} failed`);
+    if (limited) parts.push(`${limited} limited`);
     if (working) parts.push(`${working} working`);
     if (parts.length) return parts.join(' · ');
     if (done.length) return `${done.length} finished`;

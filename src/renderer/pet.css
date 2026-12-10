@@ -164,7 +164,7 @@ html, body {
   transition: background-color .12s ease;
 }
 #bubble .row + .row { margin-top: 2px; }
-#bubble .row.waiting, #bubble .row.needs-reply {
+#bubble .row.waiting, #bubble .row.needs-reply, #bubble .row.limited {
   background: color-mix(in srgb, var(--need-soft) 55%, transparent);
 }
 #bubble .row.failed {
@@ -177,6 +177,7 @@ html, body {
 #bubble .row:hover { background: var(--hover); }
 #bubble .row .dot { flex: 0 0 7px; height: 7px; border-radius: 50%; margin-top: 5px; background: var(--idle); }
 #bubble .row.waiting .dot, #bubble .row.needs-reply .dot { background: var(--need); animation: pulse 1.8s infinite; }
+#bubble .row.limited .dot { background: var(--need); }
 #bubble .row.failed .dot { background: var(--fail); }
 #bubble .row.running .dot { background: var(--run); animation: pulse 1.8s infinite; }
 #bubble .row.stale .dot { background: var(--run); opacity: .65; }
@@ -184,7 +185,7 @@ html, body {
 #bubble .txt { min-width: 0; flex: 1; }
 #bubble .t { font-weight: 600; color: var(--bubble-fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: block; }
 #bubble .d { color: var(--bubble-muted); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; font-size: 11.5px; }
-#bubble .row.waiting .d, #bubble .row.needs-reply .d { color: var(--bubble-fg2); }
+#bubble .row.waiting .d, #bubble .row.needs-reply .d, #bubble .row.limited .d { color: var(--bubble-fg2); }
 #bubble .d.solo { padding: 2px 5px 2px; }
 
 /* Compact always-on live rows (1 clean line per active/blocked thread) */
@@ -207,7 +208,7 @@ html, body {
   padding: 2.5px 6px; border-radius: 999px;
   background: var(--hover); color: var(--bubble-muted);
 }
-#bubble .row.compact.waiting .tag, #bubble .row.compact.needs-reply .tag {
+#bubble .row.compact.waiting .tag, #bubble .row.compact.needs-reply .tag, #bubble .row.compact.limited .tag {
   background: var(--need-soft); color: var(--need);
 }
 #bubble .row.compact.failed .tag {

@@ -550,6 +550,7 @@ const EVENT_TEXT = {
   waiting: t => [`Needs your decision: ${t.title}`, t.detail || 'A request is waiting for you in T3.'],
   'needs-reply': t => [`Asking you: ${t.title}`, t.detail || 'The task finished with a question for you.'],
   failed: t => [`Failed: ${t.title}`, t.detail || 'The run failed. Open T3 to see why.'],
+  limited: t => [`Limited: ${t.title}`, t.detail || 'Usage limit reached.'],
   done: t => [`Done: ${t.title}`, t.detail || 'The task finished.'],
 };
 
@@ -583,7 +584,8 @@ async function poll() {
       updateTray(mood);
       if (Date.now() >= mutedUntil) {
         for (const e of events) {
-          if (!settings.notify[e.kind]) continue;
+          const allow = settings.notify[e.kind] !== undefined ? settings.notify[e.kind] : settings.notify.failed;
+          if (!allow || !EVENT_TEXT[e.kind]) continue;
           const [title, body] = EVENT_TEXT[e.kind](e.thread);
           const envId = e.thread.envId || localEnvironmentId();
           const threadId = e.thread.id;
