@@ -21,11 +21,14 @@ function isEnvHealthy(env) {
 }
 
 function isReadFresh(c, t, now = Date.now()) {
-  return !!(c && c.runId === t.runId && c.status === t.status && (
-    ACTIVE.has(t.status)
-      ? now - c.at < READ_TTL_MS
-      : (t.status === 'waiting' ? c.updatedAt === t.updatedAt : true)
-  ));
+  if (!c || c.runId !== t.runId || c.status !== t.status) return false;
+  if (t.status === 'waiting' || (c.pendingRequestCount || 0) > 0) {
+    return c.updatedAt === t.updatedAt;
+  }
+  if (ACTIVE.has(t.status)) {
+    return c.updatedAt === t.updatedAt && (now - c.at < READ_TTL_MS);
+  }
+  return true;
 }
 
 /**
@@ -35,12 +38,14 @@ function isReadFresh(c, t, now = Date.now()) {
  */
 function deriveState(t, x = {}) {
   const now = x.now || Date.now();
-  if (t.status === 'waiting') {
-    if (t.blocked) return { state: 'running', detail: 'Waiting for a sub-task to finish' };
-    if ((x.pendingRequestCount || 0) > 0) return { state: 'waiting', detail: x.requestText || 'Needs your approval or answer' };
-    return { state: 'running', detail: x.lastText ? watcher.clip(watcher.lastParagraph(x.lastText), 140) : 'Waiting' };
-  }
-  if (ACTIVE.has(t.status)) {
+  if (ACTIVE.has(t.status) || t.status === 'waiting') {
+    if ((x.pendingRequestCount || 0) > 0) {
+      return { state: 'waiting', detail: x.requestText || 'Needs your approval or answer' };
+    }
+    if (t.status === 'waiting') {
+      if (t.blocked) return { state: 'running', detail: 'Waiting for a sub-task to finish' };
+      return { state: 'running', detail: x.lastText ? watcher.clip(watcher.lastParagraph(x.lastText), 140) : 'Waiting' };
+    }
     return { state: 'running', detail: x.lastText ? watcher.clip(watcher.lastParagraph(x.lastText), 140) : '' };
   }
   const finished = ['completed', 'failed', 'interrupted', 'cancelled', 'canceled', 'rolled_back'].includes(t.status);
@@ -321,7 +326,7 @@ class TaskSource {
     return r.threads || [];
   }
 
-  /** Latest assistant text (and pending request for waiting threads), cached and throttled. */
+  /** Latest assistant text (and pending request for waiting/running threads), cached and throttled. */
   async readThread(t) {
     if (!t || t.child || t.delegated || /^thread:(subagent|delegated-task)/.test(String(t.id || ''))) {
       return null;
@@ -329,20 +334,44 @@ class TaskSource {
     const key = t.key;
     const c = this.reads.get(key);
     if (isReadFresh(c, t)) return c;
-    const view = t.status === 'waiting' ? 'activity' : 'messages';
+    const view = (t.status === 'waiting' || (c && (c.pendingRequestCount || 0) > 0)) ? 'activity' : 'messages';
     const r = await this.client.call('t3_thread_read', {
       ...(t.isLocal ? {} : { environmentId: t.envId }),
       threadId: t.id, view, beforePosition: 1e9, limit: view === 'activity' ? 8 : 4, maxCharsPerItem: 1500,
     });
     const items = r.items || [];
     const lastAssistant = [...items].reverse().find(i => i.type === 'assistant_message' && i.text);
-    const request = [...items].reverse().find(i => REQUEST_TYPES.has(i.type) && !['completed', 'cancelled', 'failed'].includes(i.status));
+    const pendingRequestCount = r.thread ? r.thread.pendingRequestCount || 0 : 0;
+    let activityItems = view === 'activity' ? items : null;
+    // T3 Code keeps status === 'running' while a tool approval is pending; fetch recent activity items to get the prompt.
+    if (pendingRequestCount > 0 && !activityItems) {
+      try {
+        const act = await this.client.call('t3_thread_read', {
+          ...(t.isLocal ? {} : { environmentId: t.envId }),
+          threadId: t.id, view: 'activity', beforePosition: 1e9, limit: 6, maxCharsPerItem: 1500,
+        });
+        activityItems = (act && act.items) || [];
+      } catch {
+        activityItems = [];
+      }
+    }
+    const reqList = activityItems || items;
+    const doneReq = new Set(['completed', 'cancelled', 'canceled', 'failed', 'expired', 'resolved']);
+    const request = [...reqList].reverse().find(i => REQUEST_TYPES.has(i.type) && !doneReq.has(String(i.status || '')));
+    let rawReqText = request ? String(request.title || request.text || '').trim() : '';
+    if ((!rawReqText || /^ran command$/i.test(rawReqText)) && pendingRequestCount > 0) {
+      const pendingCmd = [...reqList].reverse().find(i => i.type === 'command_execution' && !doneReq.has(String(i.status || '')) && i.text);
+      if (pendingCmd) {
+        const cmdLine = String(pendingCmd.text).split(/\r?\n/)[0].replace(/^\$\s*/, '').trim();
+        if (cmdLine) rawReqText = `Approve: ${cmdLine}`;
+      }
+    }
     const run = (r.recentRuns || [])[0];
     const out = {
       runId: t.runId, status: t.status, updatedAt: t.updatedAt, at: Date.now(),
       lastText: lastAssistant ? lastAssistant.text : (c && c.lastText) || '',
-      pendingRequestCount: r.thread ? r.thread.pendingRequestCount || 0 : 0,
-      requestText: request ? watcher.clip(request.title || request.text || '', 160) : '',
+      pendingRequestCount,
+      requestText: rawReqText ? watcher.clip(rawReqText, 160) : '',
       completedAt: run && run.completedAt,
     };
     this.reads.set(key, out);

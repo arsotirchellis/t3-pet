@@ -1128,6 +1128,44 @@ async function testTasks() {
     assert.strictEqual(readCalls, 2, 'waiting thread with new updatedAt must refresh cache');
     assert.strictEqual(r2.requestText, 'Prompt 2');
     assert.strictEqual(r2.updatedAt, t2.updatedAt);
+
+    // Running thread that enters approval (status stays 'running', updatedAt advances, pendingRequestCount becomes 1)
+    let runningCalls = [];
+    let pendingNow = 0;
+    const runClient = {
+      async call(tool, args) {
+        assert.strictEqual(tool, 't3_thread_read');
+        runningCalls.push(args.view);
+        if (args.view === 'activity') {
+          return {
+            thread: { pendingRequestCount: pendingNow },
+            items: [
+              { type: 'command_execution', status: 'pending', title: 'Ran command', text: '$ gh release edit v0.4.0' },
+              { type: 'approval_request', status: 'waiting', title: null, text: 'Ran command' },
+            ],
+            recentRuns: [],
+          };
+        }
+        return {
+          thread: { pendingRequestCount: pendingNow },
+          items: [{ type: 'assistant_message', text: 'Working on it' }],
+          recentRuns: [],
+        };
+      },
+    };
+    const rts = new TaskSource({ client: runClient, getSettings: () => ({}) });
+    const tr1 = { key: 'm/run1', id: 'run1', envId: 'm', isLocal: true, runId: 'r1', status: 'running', updatedAt: nowIso(-2) };
+    const rr1 = await rts.readThread(tr1);
+    assert.strictEqual(rr1.pendingRequestCount, 0);
+    assert.deepStrictEqual(runningCalls, ['messages']);
+
+    // Approval arrives -> updatedAt changes -> must bypass READ_TTL_MS, fetch activity, and extract command text
+    pendingNow = 1;
+    const tr2 = { ...tr1, updatedAt: nowIso(-1) };
+    const rr2 = await rts.readThread(tr2);
+    assert.strictEqual(rr2.pendingRequestCount, 1);
+    assert.strictEqual(rr2.requestText, 'Approve: gh release edit v0.4.0');
+    assert.deepStrictEqual(runningCalls, ['messages', 'messages', 'activity']);
   }
 
   // 8b. Remote backoff on repeated failures + cached project names offline + scheduleList failure preserves scheduleOf

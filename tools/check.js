@@ -84,6 +84,7 @@ const { deriveState } = require('../src/tasks');
 const T = (o = {}) => ({ id: 'x', runId: 'r1', isLocal: false, updatedAt: iso(-2), completedAt: iso(-2), status: 'completed', ...o });
 const S = (t, x) => deriveState(t, { now, ...x }).state;
 assert.strictEqual(S(T({ status: 'running', completedAt: null })), 'running');
+assert.strictEqual(S(T({ status: 'running', completedAt: null }), { pendingRequestCount: 1 }), 'waiting', 'a running thread with a pending approval request needs you');
 assert.strictEqual(S(T({ status: 'waiting', completedAt: null }), { pendingRequestCount: 1 }), 'waiting', 'a pending request needs you');
 assert.strictEqual(S(T({ status: 'waiting', completedAt: null, blocked: true }), { pendingRequestCount: 0 }), 'running', 'waiting on a sub-task is still work');
 assert.strictEqual(S(T({ status: 'waiting', completedAt: null }), { pendingRequestCount: 0 }), 'running', 'waiting without a request is not "needs you"');
