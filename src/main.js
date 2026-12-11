@@ -1,6 +1,6 @@
 // T3 Pet: a desktop companion for T3 Code. Shows a Codex-compatible pet that reacts to T3 threads
 // on this computer and on every linked environment.
-const { app, BrowserWindow, ipcMain, Tray, Menu, Notification, screen, safeStorage, nativeImage, nativeTheme, shell, dialog, powerMonitor, session } = require('electron');
+const { app, BrowserWindow, ipcMain, Tray, Menu, Notification, screen, safeStorage, nativeImage, nativeTheme, shell, dialog, powerMonitor, session, systemPreferences } = require('electron');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
@@ -11,6 +11,7 @@ const { listPets, hasImageMagic, ATLAS, CODEX_PETS } = require('./pets');
 const { PetBuilder, validateModelId } = require('./builder');
 const { T3Client } = require('./t3client');
 const { TaskSource } = require('./tasks');
+const { VoiceSessionManager } = require('./voice');
 const { IS_WIN, IS_MAC, defaultPython, defaultT3App, openT3App, setMacDevLoginItem } = require('./platform');
 const { normalizeSettings, sanitizeSettingPatch, parseThreadKey, isSafeId } = require('./settings-util');
 
@@ -186,6 +187,12 @@ function publicSettings() {
 
 const t3 = new T3Client({ loadSecret, saveSecret, log: l => console.log('[t3]', l) });
 const tasks = new TaskSource({ client: t3, getSettings: () => settings, log: l => console.log('[tasks]', l) });
+const voice = new VoiceSessionManager({
+  client: t3,
+  getSettings: () => settings,
+  onPreview: ev => send(petWin, 'voice:preview', ev),
+  log: l => console.log('[voice]', l),
+});
 
 const builder = new PetBuilder({ runsDir: RUNS_DIR, getKey, getSettings: () => settings });
 builder.on('update', st => send(panelWin, 'builder:update', st));
@@ -306,7 +313,8 @@ function ensurePetOnTop(reason) {
 
 // ---------------- windows ----------------
 const PET_W = 312;
-const PET_H = 500; // tall enough for always-on live + expanded hover bubble; empty space is click-through
+const PET_H = 560; // room for status bubble above + pet + minimal voice/composer capsule below; empty space is click-through
+const PET_DOCK_RESERVE = 44;
 
 // The pet's own position (settings.petPos, the sprite's top-left on screen) is kept separate from its
 // window. The window always stays fully on screen; near an edge the pet moves inside the window instead,
@@ -321,13 +329,14 @@ function displayFor(p, w, h) {
 function currentPetPos() {
   const { w, h } = spriteSize();
   let p = settings.petPos;
-  if (!p && settings.position) p = { x: settings.position.x + PET_W - 8 - w, y: settings.position.y + PET_H - 4 - h }; // older setting
+  if (!p && settings.position) p = { x: settings.position.x + PET_W - 8 - w, y: settings.position.y + PET_H - PET_DOCK_RESERVE - h }; // older setting
   if (!p) {
     const wa = screen.getPrimaryDisplay().workArea;
-    p = { x: wa.x + wa.width - w - 32, y: wa.y + wa.height - h - 12 };
+    p = { x: wa.x + wa.width - w - 32, y: wa.y + wa.height - h - PET_DOCK_RESERVE - 4 };
   }
   const d = displayFor(p, w, h);
-  return { x: Math.min(Math.max(p.x, d.x), d.x + d.width - w), y: Math.min(Math.max(p.y, d.y), d.y + d.height - h) };
+  const maxY = Math.max(d.y, d.y + d.height - h - 36);
+  return { x: Math.min(Math.max(p.x, d.x), d.x + d.width - w), y: Math.min(Math.max(p.y, d.y), maxY) };
 }
 function petLayout() {
   const { w, h } = spriteSize();
@@ -336,7 +345,7 @@ function petLayout() {
   const winW = Math.min(PET_W, d.width);
   const winH = Math.min(PET_H, d.height);
   let wx = p.x - (winW - 8 - w); // preferred: pet near the window's bottom-right corner
-  let wy = p.y - (winH - 4 - h);
+  let wy = p.y - (winH - PET_DOCK_RESERVE - h);
   wx = Math.min(Math.max(wx, d.x), d.x + d.width - winW);
   wy = Math.min(Math.max(wy, d.y), d.y + d.height - winH);
   return {
@@ -419,7 +428,10 @@ function createPetWindow() {
   });
   win.on('closed', () => {
     if (petUnresponsiveTimer) { clearTimeout(petUnresponsiveTimer); petUnresponsiveTimer = null; }
-    if (petWin === win) petWin = null;
+    if (petWin === win) {
+      voice.dispose();
+      petWin = null;
+    }
   });
 }
 
@@ -642,8 +654,8 @@ function trayImage() {
   }
   return nativeImage.createFromPath(ICON).resize({ width: 16, height: 16 });
 }
-function openQuickCompose() {
-  if (!petVisible()) setPetVisible(true, 'new thread');
+function openQuickCompose(channel = 'pet:compose') {
+  if (!petVisible()) setPetVisible(true, channel === 'pet:voice' ? 'voice dictate' : 'new thread');
   if (!petWin || petWin.isDestroyed()) return;
   const trigger = () => {
     if (!petWin || petWin.isDestroyed()) return;
@@ -651,16 +663,20 @@ function openQuickCompose() {
     petWin.show();
     petWin.focus();
     ensurePetOnTop('check');
-    send(petWin, 'pet:compose', {});
+    send(petWin, channel, {});
   };
   if (petWin.webContents.isLoading()) petWin.webContents.once('did-finish-load', trigger);
   else trigger();
+}
+function openVoiceCompose() {
+  openQuickCompose('pet:voice');
 }
 function trayMenu() {
   const pets = listPets();
   const cur = currentPet();
   return Menu.buildFromTemplate([
-    { label: 'New thread…', click: openQuickCompose },
+    { label: 'New thread…', click: () => openQuickCompose('pet:compose') },
+    { label: 'Dictate new thread…', click: openVoiceCompose },
     { label: 'Open tasks', click: () => openPanel('tasks') },
     { label: 'Build a new pet…', click: () => openPanel('build') },
     { label: 'Switch pet', submenu: pets.length ? pets.map(p => ({ label: p.displayName, type: 'radio', checked: !!cur && p.id === cur.id, click: () => setPet(p.id) })) : [{ label: 'No pets yet', enabled: false }] },
@@ -721,6 +737,7 @@ function recreatePetWindow(reason = '') {
     petWin.removeAllListeners('closed');
     petWin.destroy();
   }
+  voice.dispose();
   petWin = null;
   if (!app.isQuitting && !settings.petHidden) createPetWindow();
 }
@@ -806,9 +823,69 @@ onIpc('pet:focus', 'pet', () => {
     ensurePetOnTop('check');
   }
 });
-onIpc('t3:focus', 'panel', () => focusT3());
+onIpc('t3:focus', 'either', () => focusT3());
 onIpc('t3:get', 'panel', () => shell.openExternal('https://github.com/pingdotgg/t3code').catch(() => {}));
 onIpc('t3:openThread', 'either', (_e, key) => { if (typeof key === 'string') openThread(key); });
+handleIpc('voice:permission', 'pet', async () => {
+  if (!IS_MAC || !systemPreferences || typeof systemPreferences.getMediaAccessStatus !== 'function') {
+    return { ok: true, status: 'granted' };
+  }
+  const status = systemPreferences.getMediaAccessStatus('microphone');
+  if (status === 'granted') return { ok: true, status: 'granted' };
+  if (status === 'not-determined' && typeof systemPreferences.askForMediaAccess === 'function') {
+    dialogCount++;
+    try {
+      const granted = await systemPreferences.askForMediaAccess('microphone');
+      if (granted) return { ok: true, status: 'granted' };
+      return {
+        ok: false,
+        status: 'denied',
+        error: 'Microphone access was denied. Allow T3 Pet in System Settings → Privacy & Security → Microphone.',
+      };
+    } catch {
+      return {
+        ok: false,
+        status: 'denied',
+        error: 'Could not request microphone access. Check System Settings → Privacy & Security → Microphone.',
+      };
+    } finally {
+      dialogCount = Math.max(0, dialogCount - 1);
+    }
+  }
+  return {
+    ok: false,
+    status,
+    error: 'Microphone access is blocked. Allow T3 Pet in System Settings → Privacy & Security → Microphone.',
+  };
+});
+onIpc('voice:openMicSettings', 'pet', () => {
+  if (IS_MAC) {
+    shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone').catch(() => {});
+  } else if (IS_WIN) {
+    shell.openExternal('ms-settings:privacy-microphone').catch(() => {});
+  }
+});
+handleIpc('voice:start', 'pet', async (_e, req) => {
+  const safe = req && typeof req === 'object' ? req : {};
+  const projectName = typeof safe.projectName === 'string' ? safe.projectName.trim().slice(0, 50) : '';
+  return voice.start({ projectName });
+});
+onIpc('voice:chunk', 'pet', (_e, req) => {
+  if (!req || typeof req !== 'object' || typeof req.sessionId !== 'string' || !req.pcm) return;
+  voice.feed(req.sessionId, req.pcm);
+});
+handleIpc('voice:finish', 'pet', async (_e, req) => {
+  const safe = req && typeof req === 'object' ? req : {};
+  const sessionId = typeof safe.sessionId === 'string' ? safe.sessionId : '';
+  const draft = typeof safe.draft === 'string' ? safe.draft.slice(0, 100000) : '';
+  const sel = safe.selection && typeof safe.selection === 'object'
+    ? { start: Number(safe.selection.start) || 0, end: Number(safe.selection.end) || 0 }
+    : null;
+  return voice.finish(sessionId, { draft, selection: sel });
+});
+onIpc('voice:cancel', 'pet', (_e, sessionId) => {
+  voice.cancel(typeof sessionId === 'string' ? sessionId : undefined);
+});
 onIpc('panel:pin', 'panel', (_e, pinned) => { panelPinned = !!pinned; });
 onIpc('panel:close', 'panel', () => { if (panelWin && !panelWin.isDestroyed()) panelWin.hide(); });
 handleIpc('pet:visibility', 'panel', () => ({ visible: !settings.petHidden }));
@@ -1142,13 +1219,14 @@ app.on('before-quit', e => {
   if (petRecreateTimer) { clearTimeout(petRecreateTimer); petRecreateTimer = null; }
   if (petUnresponsiveTimer) { clearTimeout(petUnresponsiveTimer); petUnresponsiveTimer = null; }
   if (themeWatcher) { themeWatcher.close(); themeWatcher = null; }
+  voice.dispose();
   builder.cancel();
   const memReadSid = memorySecrets.read && memorySecrets.read.sessionId;
-  if (!quittingCleanupDone && (t3.activeSetupSessionId || memReadSid)) {
+  if (!quittingCleanupDone && (t3.activeSetupSessionId || t3.activeVoiceSessionId || memReadSid)) {
     quittingCleanupDone = true;
     e.preventDefault();
     const cleanups = [];
-    if (t3.activeSetupSessionId) cleanups.push(t3.cleanup().catch(() => {}));
+    if (t3.activeSetupSessionId || t3.activeVoiceSessionId) cleanups.push(t3.cleanup().catch(() => {}));
     if (memReadSid) {
       delete memorySecrets.read;
       cleanups.push(t3.revokeSession(memReadSid).catch(() => {}));
@@ -1162,8 +1240,25 @@ app.on('before-quit', e => {
 app.on('window-all-closed', () => { /* keep running in the tray */ });
 
 app.whenReady().then(() => {
-  session.defaultSession.setPermissionRequestHandler((_wc, _permission, cb) => cb(false));
-  session.defaultSession.setPermissionCheckHandler(() => false);
+  const isPetMediaOrigin = wc => {
+    if (!wc || wc.isDestroyed() || !petWin || petWin.isDestroyed() || wc !== petWin.webContents) return false;
+    return samePageUrl(stripUrlQueryHash(wc.getURL()), PET_PAGE_URL);
+  };
+  session.defaultSession.setPermissionRequestHandler((wc, permission, cb, details) => {
+    if (permission === 'media' && isPetMediaOrigin(wc)) {
+      const types = details && Array.isArray(details.mediaTypes) ? details.mediaTypes : null;
+      const audioOnly = !types || (types.length > 0 && types.every(t => t === 'audio'));
+      if (audioOnly) return cb(true);
+    }
+    cb(false);
+  });
+  session.defaultSession.setPermissionCheckHandler((wc, permission, _origin, details) => {
+    if ((permission === 'media' || permission === 'microphone') && isPetMediaOrigin(wc)) {
+      const mediaType = details && details.mediaType;
+      if (!mediaType || mediaType === 'audio') return true;
+    }
+    return false;
+  });
   if (IS_MAC && app.dock) app.dock.hide();
   themeWatcher = watchT3Theme({
     t3Dir: watcher.T3_DIR,

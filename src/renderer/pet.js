@@ -6,6 +6,7 @@ const sprite = document.getElementById('sprite');
 const bubble = document.getElementById('bubble');
 const bubbleClip = document.getElementById('bubble-clip') || bubble;
 const badge = document.getElementById('badge');
+const dock = document.getElementById('dock');
 const BM = window.BubbleModel;
 
 let cfg = null;
@@ -23,7 +24,8 @@ let hoverLeaveTimer = null;
 let bubbleAnimTimer = null;
 let bubbleEndHandler = null;
 let lastBubbleMode = 'hidden';
-let composing = false;
+let dockMode = 'idle';      // 'idle' | 'voice' | 'compose'
+let petLift = 0;            // temporary upward shift (px) so below-pet composer never clips off screen bottom
 let composerDraft = '';
 let composerSelected = '';
 let composerUserPicked = false;
@@ -32,6 +34,20 @@ let composerProjects = [];
 let composerActionsEnabled = true;
 let composerSending = false;
 let composerEnabling = false;
+let composerError = '';
+let voicePhase = 'idle';    // 'idle' | 'preparing' | 'recording' | 'transcribing' | 'error'
+let voiceSessionId = null;
+let voiceOpGen = 0;
+let voiceLabel = '';
+let voiceError = null;      // { message, code, needsT3Setup }
+let voicePreview = null;    // { committed, tentative }
+let voiceStartedAt = 0;
+let voiceElapsedTimer = null;
+let voiceCapture = null;    // { stop(), release() }
+let voiceSelection = null;  // { start, end }
+let voiceSubmitAfter = null; // { openInT3 } | null
+const VOICE_METER_BARS = 14;
+const voiceMeterHistory = new Array(VOICE_METER_BARS).fill(0);
 let activeToast = null;     // { event, heading, extraCount }
 let toastTimer = null;
 let showProblemToast = false;
@@ -242,17 +258,12 @@ function renderNoteHtml() {
   return `<div class="note ${esc(activeNote.kind || '')}">${esc(activeNote.text)}</div>`;
 }
 
-function newBtnHtml() {
-  const icons = window.ICONS || {};
-  return `<button type="button" class="new-btn" data-new-thread="1" title="Start a new thread in T3 Code">${icons.plus || '+'}<span>New</span></button>`;
-}
-
 function renderBubbleHtml(view) {
   const multi = !!(snapshot && (snapshot.environments || []).length > 1);
   const machineOf = t => (multi && !t.isLocal ? t.envLabel : '');
 
   if (view.mode === 'loading') {
-    return `<div class="head"><span class="head-title">${esc(view.header)}</span>${newBtnHtml()}</div>`;
+    return `<div class="head"><span class="head-title">${esc(view.header)}</span></div>`;
   }
   if (view.mode === 'problem') {
     const pr = snapshot && snapshot.problem;
@@ -275,7 +286,7 @@ function renderBubbleHtml(view) {
   }
   if (view.mode === 'hover') {
     if (!view.pinnedRows.length && !view.doneRows.length) {
-      return `<div class="head"><span class="mood idle"></span><span class="head-title">All caught up</span>${newBtnHtml()}</div><div class="d solo">Nothing is running or waiting for you. Click me for the task list.</div>${renderNoteHtml()}`;
+      return `<div class="head"><span class="mood idle"></span><span class="head-title">All caught up</span></div><div class="d solo">Nothing is running or waiting for you. Click me for the task list.</div>${renderNoteHtml()}`;
     }
     let sections = '';
     if (view.pinnedRows.length) {
@@ -295,7 +306,7 @@ function renderBubbleHtml(view) {
       sections += head + doneRows;
     }
     const more = view.footer ? `<div class="more">${esc(view.footer)}</div>` : '';
-    return `<div class="head"><span class="mood ${esc(view.moodAnim)}"></span><span class="head-title">${esc(view.header)}</span>${newBtnHtml()}</div><div class="rows-scroll">${sections}</div>${more}${renderNoteHtml()}`;
+    return `<div class="head"><span class="mood ${esc(view.moodAnim)}"></span><span class="head-title">${esc(view.header)}</span></div><div class="rows-scroll">${sections}</div>${more}${renderNoteHtml()}`;
   }
   return '';
 }
@@ -387,18 +398,10 @@ function animateBubbleHeight(fromHeight, triggerReveal = false) {
 }
 
 function syncBubble() {
-  if (composing) {
-    bubble.classList.remove('pinned', 'hover', 'hidden');
-    bubble.classList.add('composing');
-    lastBubbleMode = 'composing';
-    positionBubble();
-    return;
-  }
   const wasHidden = bubble.classList.contains('hidden');
   const prevMode = lastBubbleMode;
   const prevH = !wasHidden ? bubbleClip.getBoundingClientRect().height : 0;
 
-  bubble.classList.remove('composing');
   const view = BM.computeBubbleView({
     snapshot,
     mood,
@@ -433,12 +436,708 @@ function syncBubble() {
   }
 }
 
-// ---------- inline quick new-thread composer ----------
+// ---------- inline quick new-thread composer + T3 Code voice transcription ----------
+function isVoiceBusy() {
+  return voicePhase === 'preparing' || voicePhase === 'recording' || voicePhase === 'transcribing';
+}
+
+function formatVoiceElapsed(ms) {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+class FallbackSincResampler {
+  constructor(inputRate) {
+    this.ratio = inputRate / 16000;
+    const taps = inputRate === 16000 ? 1 : 63;
+    this.coefficients = new Float64Array(taps);
+    this.history = new Float32Array(taps);
+    this.position = 0;
+    this.phase = 0;
+    const half = (taps - 1) / 2;
+    const cutoff = 7200 / inputRate;
+    let sum = 0;
+    for (let i = 0; i < taps; i++) {
+      const k = i - half;
+      const sinc = k === 0 ? 2 * cutoff : Math.sin(2 * Math.PI * cutoff * k) / (Math.PI * k);
+      const win = half === 0 ? 1 : 0.54 - 0.46 * Math.cos((Math.PI * i) / half);
+      this.coefficients[i] = sinc * win;
+      sum += this.coefficients[i];
+    }
+    for (let i = 0; i < taps; i++) this.coefficients[i] /= sum;
+  }
+  push(samples) {
+    const out = [];
+    const len = this.history.length;
+    for (let i = 0; i < samples.length; i++) {
+      this.history[this.position] = samples[i];
+      this.phase += 1;
+      if (this.phase >= this.ratio) {
+        this.phase -= this.ratio;
+        let acc = 0;
+        for (let t = 0; t < len; t++) {
+          acc += this.history[(this.position - t + len) % len] * this.coefficients[t];
+        }
+        out.push(Math.max(-1, Math.min(1, acc)));
+      }
+      this.position = (this.position + 1) % len;
+    }
+    return Float32Array.from(out);
+  }
+  flush() {
+    if (this.coefficients.length === 1) return new Float32Array(0);
+    return this.push(new Float32Array(this.history.length - 1));
+  }
+}
+
+async function startPcmAudioCapture({ onChunk, onLevel, onLimit, onError }) {
+  if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+    throw new Error('Microphone capture is not available on this system.');
+  }
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: { ideal: 1 }, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+  } catch (e) {
+    if (e && (e.name === 'OverconstrainedError' || e.name === 'NotFoundError')) {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } else {
+      throw e;
+    }
+  }
+
+  let ctx = null;
+  let source = null;
+  let processor = null;
+  let silentGain = null;
+  let released = false;
+  let stopResolve = null;
+
+  const release = () => {
+    if (released) return;
+    released = true;
+    if (stopResolve) {
+      const r = stopResolve;
+      stopResolve = null;
+      r();
+    }
+    try { if (processor) processor.disconnect(); } catch {}
+    try { if (processor && processor.port) processor.port.close(); } catch {}
+    try { if (source) source.disconnect(); } catch {}
+    try { if (silentGain) silentGain.disconnect(); } catch {}
+    processor = null;
+    source = null;
+    silentGain = null;
+    if (stream) {
+      for (const track of stream.getTracks()) {
+        try { track.stop(); } catch {}
+      }
+      stream = null;
+    }
+    if (ctx) {
+      try { ctx.close(); } catch {}
+      ctx = null;
+    }
+  };
+
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    ctx = new AudioCtx();
+    if (ctx.sampleRate < 16000) {
+      throw new Error('Microphone sample rate must be at least 16 kHz.');
+    }
+    source = ctx.createMediaStreamSource(stream);
+    silentGain = ctx.createGain();
+    silentGain.gain.value = 0;
+
+    for (const track of stream.getTracks()) {
+      track.addEventListener('ended', () => {
+        if (!released) onError('The microphone disconnected.');
+      }, { once: true });
+    }
+
+    let usingWorklet = false;
+    if (ctx.audioWorklet && typeof AudioWorkletNode === 'function') {
+      try {
+        const workletUrl = new URL('pcm-worklet.js', location.href).href;
+        await ctx.audioWorklet.addModule(workletUrl);
+        if (released) return { stop: async () => {}, release };
+        const node = new AudioWorkletNode(ctx, 't3pet-pcm-capture', { channelCount: 1 });
+        node.port.onmessage = ({ data }) => {
+          if (released) return;
+          if (data === 'stopped') {
+            if (stopResolve) {
+              const r = stopResolve;
+              stopResolve = null;
+              r();
+            }
+          } else if (data === 'limit') {
+            onLimit();
+          } else if (typeof data === 'number') {
+            onLevel(data);
+          } else if (data instanceof Float32Array && data.length > 0) {
+            onChunk(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+          }
+        };
+        node.onprocessorerror = () => {
+          if (!released) onError('Microphone audio processing failed.');
+        };
+        processor = node;
+        source.connect(node);
+        node.connect(silentGain);
+        silentGain.connect(ctx.destination);
+        await ctx.resume();
+        node.port.postMessage('start');
+        usingWorklet = true;
+      } catch {
+        usingWorklet = false;
+      }
+    }
+
+    if (!usingWorklet) {
+      const sp = ctx.createScriptProcessor(4096, 1, 1);
+      const resampler = new FallbackSincResampler(ctx.sampleRate);
+      const chunkBuf = new Float32Array(8000);
+      let chunkLen = 0;
+      let totalSamples = 0;
+      let active = true;
+      let smoothedLevel = 0;
+      const MAX_SAMPLES = 16000 * 5 * 60;
+
+      const emitChunk = () => {
+        if (chunkLen <= 0) return;
+        const slice = chunkBuf.slice(0, chunkLen);
+        chunkLen = 0;
+        onChunk(new Uint8Array(slice.buffer, slice.byteOffset, slice.byteLength));
+      };
+      const appendResampled = samples => {
+        for (let i = 0; i < samples.length; i++) {
+          if (totalSamples >= MAX_SAMPLES) {
+            active = false;
+            emitChunk();
+            onLimit();
+            break;
+          }
+          chunkBuf[chunkLen++] = samples[i];
+          totalSamples++;
+          if (chunkLen === chunkBuf.length) emitChunk();
+        }
+      };
+
+      sp.onaudioprocess = ev => {
+        if (released || !active) return;
+        const ch = ev.inputBuffer.getChannelData(0);
+        let energy = 0;
+        for (let i = 0; i < ch.length; i++) energy += ch[i] * ch[i];
+        const rms = Math.min(1, Math.sqrt(energy / Math.max(1, ch.length)) * 4);
+        const tau = rms > smoothedLevel ? 0.075 : 0.2;
+        const decay = Math.exp(-ch.length / ctx.sampleRate / tau);
+        smoothedLevel = rms + (smoothedLevel - rms) * decay;
+        onLevel(smoothedLevel);
+        appendResampled(resampler.push(ch));
+      };
+      sp._flushFallback = () => {
+        if (!active) return;
+        active = false;
+        appendResampled(resampler.flush());
+        emitChunk();
+      };
+      processor = sp;
+      source.connect(sp);
+      sp.connect(silentGain);
+      silentGain.connect(ctx.destination);
+      await ctx.resume();
+    }
+
+    const stop = async () => {
+      if (released) return;
+      if (usingWorklet && processor && processor.port) {
+        await new Promise(resolve => {
+          stopResolve = resolve;
+          const timer = setTimeout(() => {
+            if (stopResolve === resolve) {
+              stopResolve = null;
+              resolve();
+            }
+          }, 1500);
+          const orig = stopResolve;
+          stopResolve = () => { clearTimeout(timer); orig(); };
+          try { processor.port.postMessage('stop'); } catch { clearTimeout(timer); resolve(); }
+        });
+      } else if (processor && typeof processor._flushFallback === 'function') {
+        processor._flushFallback();
+      }
+      release();
+    };
+
+    return { stop, release };
+  } catch (e) {
+    release();
+    throw e;
+  }
+}
+
+function pushVoiceMeterLevel(level) {
+  const clamped = Math.max(0, Math.min(1, Number(level) || 0));
+  const shaped = clamped > 0 ? Math.pow(clamped, 0.72) : 0;
+  voiceMeterHistory.copyWithin(0, 1);
+  voiceMeterHistory[voiceMeterHistory.length - 1] = shaped;
+  const meter = document.getElementById('dockMeter');
+  if (!meter) return;
+  const reduced = !!(REDUCED_MOTION && REDUCED_MOTION.matches);
+  const bars = meter.children;
+  for (let i = 0; i < bars.length; i++) {
+    const v = voiceMeterHistory[i] || 0;
+    bars[i].style.opacity = String(0.34 + v * 0.62);
+    bars[i].style.transform = `scaleY(${reduced ? 0.42 : Math.max(0.24, v)})`;
+  }
+}
+
+function voicePreviewHtml() {
+  if (!voicePreview || (!voicePreview.committed && !voicePreview.tentative)) return '';
+  return `<div class="vpreview" id="dockVPreview"><span>${esc(voicePreview.committed)}</span>${voicePreview.tentative ? `<span class="tent">${voicePreview.committed ? ' ' : ''}${esc(voicePreview.tentative)}</span>` : ''}</div>`;
+}
+
+function voiceStripHtml() {
+  const icons = window.ICONS || {};
+  if (voicePhase === 'preparing') {
+    return `
+      <div class="vstrip preparing">
+        <span class="vdot"></span>
+        <span class="vlabel">Connecting…</span>
+        <button type="button" class="act-btn" data-vact="cancel" title="Cancel (Esc)">${icons.close || '×'}</button>
+      </div>`;
+  }
+  if (voicePhase === 'recording') {
+    const barsHtml = Array.from({ length: VOICE_METER_BARS }, () => '<span></span>').join('');
+    const elapsed = formatVoiceElapsed(Date.now() - voiceStartedAt);
+    return `
+      <div class="vstrip recording" title="${esc(voiceLabel ? `Transcribing with ${voiceLabel}` : 'Recording')}">
+        <span class="vdot"></span>
+        <div class="vmeter" id="dockMeter" aria-hidden="true">${barsHtml}</div>
+        <span class="vtime" id="dockVTime">${esc(elapsed)}</span>
+        <button type="button" class="act-btn" data-vact="cancel" title="Discard (Esc)">${icons.close || '×'}</button>
+        <button type="button" class="act-btn stop" data-vact="stop" title="Done &amp; transcribe">${icons.check || '✓'}</button>
+      </div>`;
+  }
+  if (voicePhase === 'transcribing') {
+    return `
+      <div class="vstrip transcribing">
+        <span class="vdot"></span>
+        <span class="vlabel">Transcribing…</span>
+        <button type="button" class="act-btn" data-vact="cancel" title="Cancel (Esc)">${icons.close || '×'}</button>
+      </div>`;
+  }
+  if (voicePhase === 'error') {
+    const err = voiceError || { message: 'Transcription failed.' };
+    let actionBtn = '<button type="button" class="vpill-btn" data-vact="retry">Retry</button>';
+    if (err.code === 'mic-denied') actionBtn = '<button type="button" class="vpill-btn" data-vact="mic-settings">Settings</button>';
+    else if (err.needsT3Setup) actionBtn = '<button type="button" class="vpill-btn" data-vact="open-t3">Open T3</button>';
+    return `
+      <div class="vstrip error">
+        <span class="vdot"></span>
+        <span class="vlabel">${esc(err.message)}</span>
+        ${actionBtn}
+        <button type="button" class="act-btn" data-vact="dismiss" title="Dismiss">${icons.close || '×'}</button>
+      </div>`;
+  }
+  return '';
+}
+
+function autoSizeComposerInput(ta) {
+  if (!ta) return;
+  ta.style.height = 'auto';
+  const nextH = Math.min(92, Math.max(22, ta.scrollHeight));
+  ta.style.height = `${nextH}px`;
+}
+
+function renderDockIdle() {
+  if (!dock) return;
+  const icons = window.ICONS || {};
+  dock.className = 'idle';
+  dock.innerHTML = `
+    <button type="button" class="dock-btn" data-dock="new" title="New thread in T3 Code">${icons.compose || icons.plus || '+'}</button>
+    <span class="dock-sep" aria-hidden="true"></span>
+    <button type="button" class="dock-btn" data-dock="voice" title="Dictate &amp; transcribe via T3 Code">${icons.voice || icons.mic || '●'}</button>
+    <span class="dock-sep" aria-hidden="true"></span>
+    <button type="button" class="dock-btn" data-dock="tasks" title="Open task list">${icons.chevronUp || '▴'}</button>`;
+  positionDockAndPet();
+}
+
+function renderDockVoice() {
+  if (!dock) return;
+  dock.className = `voice${voicePhase === 'recording' ? ' is-recording' : ''}${voicePhase === 'error' ? ' is-error' : ''}`;
+  dock.innerHTML = `${voiceStripHtml()}${(voicePhase === 'recording' || voicePhase === 'transcribing') ? voicePreviewHtml() : ''}`;
+  if (voicePhase === 'recording') pushVoiceMeterLevel(voiceMeterHistory[voiceMeterHistory.length - 1]);
+  positionDockAndPet();
+}
+
+function renderComposeBar() {
+  if (dockMode !== 'compose') return;
+  const bar = document.getElementById('dockBar');
+  const previewSlot = document.getElementById('dockPreviewSlot');
+  if (!bar) return;
+  const icons = window.ICONS || {};
+  dock.classList.toggle('is-recording', voicePhase === 'recording');
+
+  if (previewSlot) {
+    previewSlot.innerHTML = (voicePhase === 'recording' || voicePhase === 'transcribing') ? voicePreviewHtml() : '';
+  }
+
+  if (voicePhase !== 'idle') {
+    bar.innerHTML = voiceStripHtml();
+    if (voicePhase === 'recording') pushVoiceMeterLevel(voiceMeterHistory[voiceMeterHistory.length - 1]);
+  } else {
+    bar.innerHTML = `
+      <span class="dock-proj-wrap"><select class="dock-proj" id="dockProj" aria-label="Project"></select></span>
+      <div class="dock-actions">
+        <button type="button" class="act-btn" data-cact="voice" title="Dictate via T3 Code"${composerSending ? ' disabled' : ''}>${icons.voice || icons.mic || '●'}</button>
+        <button type="button" class="act-btn" data-cact="open" title="Start &amp; open in T3 Code"${composerSending ? ' disabled' : ''}>${icons.external || '↗'}</button>
+        <button type="button" class="act-btn send" data-cact="send" title="Start thread (Enter)"${composerSending ? ' disabled' : ''}>${icons.arrowUp || '↑'}</button>
+      </div>`;
+    populateComposerProjects();
+    const sel = document.getElementById('dockProj');
+    if (sel) {
+      sel.addEventListener('change', () => {
+        composerUserPicked = true;
+        composerSelected = sel.value;
+        const ta = document.getElementById('dockInput');
+        if (ta) ta.focus();
+      });
+    }
+  }
+  positionDockAndPet();
+}
+
+function updateComposerBanners() {
+  if (dockMode !== 'compose') return;
+  const auth = document.getElementById('dockAuth');
+  if (auth) auth.hidden = !!composerActionsEnabled;
+  const errEl = document.getElementById('dockErr');
+  if (errEl) {
+    errEl.hidden = !composerError;
+    errEl.textContent = composerError;
+  }
+  positionDockAndPet();
+}
+
+function renderVoiceUi() {
+  if (dockMode === 'voice') {
+    if (voicePhase === 'idle') {
+      dockMode = 'idle';
+      renderDockIdle();
+      releaseMouseIfIdle();
+    } else {
+      renderDockVoice();
+    }
+  } else if (dockMode === 'compose') {
+    renderComposeBar();
+  }
+}
+
+function updateVoicePreviewDom() {
+  if (voicePhase !== 'recording' && voicePhase !== 'transcribing') return;
+  if (!voicePreview || (!voicePreview.committed && !voicePreview.tentative)) return;
+  const existing = document.getElementById('dockVPreview');
+  if (existing) {
+    existing.innerHTML = `<span>${esc(voicePreview.committed)}</span>${voicePreview.tentative ? `<span class="tent">${voicePreview.committed ? ' ' : ''}${esc(voicePreview.tentative)}</span>` : ''}`;
+    existing.scrollTop = existing.scrollHeight;
+    positionDockAndPet();
+  } else {
+    renderVoiceUi();
+  }
+}
+
+function clearVoiceRuntime() {
+  clearInterval(voiceElapsedTimer);
+  voiceElapsedTimer = null;
+  if (voiceCapture) {
+    const cap = voiceCapture;
+    voiceCapture = null;
+    cap.release();
+  }
+  voiceMeterHistory.fill(0);
+}
+
+function insertTranscriptAtSelection(ta, transcript, sel) {
+  const clean = String(transcript || '').trim();
+  if (!ta || !clean) return;
+  const val = ta.value || '';
+  const start = sel && Number.isFinite(sel.start) ? Math.max(0, Math.min(sel.start, val.length)) : val.length;
+  const end = sel && Number.isFinite(sel.end) ? Math.max(start, Math.min(sel.end, val.length)) : start;
+  const before = val.slice(0, start);
+  const after = val.slice(end);
+  const lead = before.length > 0 && !/\s$/.test(before) ? ' ' : '';
+  const trail = after.length > 0 && !/^\s/.test(after) ? ' ' : '';
+  const nextVal = before + lead + clean + trail + after;
+  const nextPos = before.length + lead.length + clean.length;
+  ta.value = nextVal;
+  composerDraft = nextVal;
+  autoSizeComposerInput(ta);
+  ta.focus();
+  ta.setSelectionRange(nextPos, nextPos);
+  positionDockAndPet();
+}
+
+function appendTranscriptToDraft(transcript) {
+  const clean = String(transcript || '').trim();
+  if (!clean) return;
+  const before = composerDraft || '';
+  const lead = before.length > 0 && !/\s$/.test(before) ? ' ' : '';
+  composerDraft = before + lead + clean;
+}
+
+function cancelVoiceDictation({ keepError = false } = {}) {
+  voiceOpGen++;
+  const sid = voiceSessionId;
+  voiceSessionId = null;
+  voiceSubmitAfter = null;
+  voicePreview = null;
+  voiceLabel = '';
+  clearVoiceRuntime();
+  if (sid && typeof window.pet.voiceCancel === 'function') {
+    window.pet.voiceCancel(sid);
+  }
+  if (!keepError) {
+    voicePhase = 'idle';
+    voiceError = null;
+  }
+  renderVoiceUi();
+}
+
+function setVoiceError(message, { code = 'error', needsT3Setup = false } = {}) {
+  voiceOpGen++;
+  const sid = voiceSessionId;
+  voiceSessionId = null;
+  voiceSubmitAfter = null;
+  voicePreview = null;
+  clearVoiceRuntime();
+  if (sid && typeof window.pet.voiceCancel === 'function') {
+    window.pet.voiceCancel(sid);
+  }
+  voicePhase = 'error';
+  voiceError = { message, code, needsT3Setup };
+  renderVoiceUi();
+}
+
+function selectedComposerProjectName() {
+  const sel = document.getElementById('dockProj');
+  const key = (sel && sel.value) || composerSelected;
+  const p = composerProjects.find(x => x.key === key);
+  return p && p.name ? p.name : '';
+}
+
+let projectsLoadPromise = null;
+async function ensureComposerProjects() {
+  if (projectsLoadPromise) return projectsLoadPromise;
+  projectsLoadPromise = (async () => {
+    try {
+      const info = await window.pet.launchProjects();
+      if (!info) return;
+      composerProjectsLoaded = true;
+      if (Array.isArray(info.projects)) composerProjects = info.projects;
+      composerActionsEnabled = info.actionsEnabled !== false;
+      if (dockMode === 'compose') {
+        populateComposerProjects(info.defaultProject || info.lastProject || '');
+        updateComposerBanners();
+      } else if (!composerUserPicked && (info.defaultProject || info.lastProject)) {
+        composerSelected = info.defaultProject || info.lastProject;
+      }
+    } catch {
+      composerProjectsLoaded = true;
+      if (dockMode === 'compose') populateComposerProjects();
+    } finally {
+      projectsLoadPromise = null;
+    }
+  })();
+  return projectsLoadPromise;
+}
+
+async function startVoiceDictation({ standalone = false } = {}) {
+  if (composerSending) return;
+  if (voicePhase === 'recording') {
+    await stopVoiceDictation();
+    return;
+  }
+  if (voicePhase === 'preparing' || voicePhase === 'transcribing') {
+    cancelVoiceDictation();
+    return;
+  }
+
+  if (standalone) {
+    dockMode = 'voice';
+    window.pet.focusSelf();
+    ensureComposerProjects();
+    voiceSelection = null;
+  } else if (dockMode === 'compose') {
+    const ta = document.getElementById('dockInput');
+    voiceSelection = ta
+      ? { start: ta.selectionStart ?? ta.value.length, end: ta.selectionEnd ?? ta.value.length }
+      : { start: 0, end: 0 };
+  } else {
+    return;
+  }
+
+  composerError = '';
+  voiceSubmitAfter = null;
+  voicePreview = null;
+  voiceError = null;
+  voiceLabel = '';
+  voicePhase = 'preparing';
+  const gen = ++voiceOpGen;
+  renderVoiceUi();
+
+  try {
+    const started = await window.pet.voiceStart({ projectName: selectedComposerProjectName() });
+    if (gen !== voiceOpGen || dockMode === 'idle') {
+      if (started && started.sessionId) window.pet.voiceCancel(started.sessionId);
+      return;
+    }
+    if (!started || !started.ok) {
+      setVoiceError((started && started.error) || 'T3 Code transcription is unavailable.', {
+        code: (started && started.code) || 'unavailable',
+        needsT3Setup: !!(started && started.needsT3Setup),
+      });
+      return;
+    }
+    voiceSessionId = started.sessionId;
+    voiceLabel = started.label || 'T3 Code';
+
+    const perm = await window.pet.voicePermission();
+    if (gen !== voiceOpGen || dockMode === 'idle') {
+      window.pet.voiceCancel(started.sessionId);
+      return;
+    }
+    if (!perm || !perm.ok) {
+      setVoiceError((perm && perm.error) || 'Microphone blocked.', { code: 'mic-denied' });
+      return;
+    }
+
+    const sid = started.sessionId;
+    const capture = await startPcmAudioCapture({
+      onChunk: bytes => {
+        if (gen !== voiceOpGen || voiceSessionId !== sid) return;
+        window.pet.voiceChunk(sid, bytes);
+      },
+      onLevel: level => {
+        if (gen !== voiceOpGen || voicePhase !== 'recording') return;
+        pushVoiceMeterLevel(level);
+      },
+      onLimit: () => {
+        if (gen === voiceOpGen && voicePhase === 'recording') stopVoiceDictation();
+      },
+      onError: msg => {
+        if (gen === voiceOpGen && voicePhase === 'recording') {
+          setVoiceError(msg || 'Microphone failed.', { code: 'mic-failed' });
+        }
+      },
+    });
+
+    if (gen !== voiceOpGen || dockMode === 'idle') {
+      capture.release();
+      window.pet.voiceCancel(sid);
+      return;
+    }
+
+    voiceCapture = capture;
+    voicePhase = 'recording';
+    voiceStartedAt = Date.now();
+    renderVoiceUi();
+    window.pet.focusSelf();
+    const ta = document.getElementById('dockInput');
+    if (ta) ta.focus();
+    clearInterval(voiceElapsedTimer);
+    voiceElapsedTimer = setInterval(() => {
+      if (voicePhase !== 'recording') return;
+      const el = document.getElementById('dockVTime');
+      if (el) el.textContent = formatVoiceElapsed(Date.now() - voiceStartedAt);
+    }, 250);
+  } catch (err) {
+    if (gen !== voiceOpGen) return;
+    const name = err && err.name;
+    if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+      setVoiceError('Microphone access denied.', { code: 'mic-denied' });
+    } else if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+      setVoiceError('No microphone found.', { code: 'no-mic' });
+    } else {
+      setVoiceError((err && err.message) || 'Could not start recording.', { code: 'start-failed' });
+    }
+  }
+}
+
+async function stopVoiceDictation() {
+  if (voicePhase !== 'recording') return;
+  const gen = voiceOpGen;
+  const sid = voiceSessionId;
+  const cap = voiceCapture;
+  voiceCapture = null;
+  clearInterval(voiceElapsedTimer);
+  voiceElapsedTimer = null;
+
+  voicePhase = 'transcribing';
+  renderVoiceUi();
+
+  try {
+    if (cap) await cap.stop();
+    if (gen !== voiceOpGen || dockMode === 'idle') return;
+    const ta = document.getElementById('dockInput');
+    const draft = ta ? ta.value : composerDraft;
+    const sel = voiceSelection || { start: draft.length, end: draft.length };
+    const r = await window.pet.voiceFinish({ sessionId: sid, draft, selection: sel });
+    if (gen !== voiceOpGen || dockMode === 'idle') return;
+
+    voiceSessionId = null;
+    if (r && r.ok && r.text) {
+      const submitOpts = voiceSubmitAfter;
+      voiceSubmitAfter = null;
+      voicePhase = 'idle';
+      voicePreview = null;
+      voiceError = null;
+
+      if (dockMode === 'voice') {
+        appendTranscriptToDraft(r.text);
+        openComposer({ focusEnd: true });
+      } else {
+        renderComposeBar();
+        const promptEl = document.getElementById('dockInput');
+        insertTranscriptAtSelection(promptEl, r.text, sel);
+      }
+      if (submitOpts) submitComposer(submitOpts);
+      return;
+    }
+
+    if (r && r.code === 'no-speech') {
+      setVoiceError('No speech heard.', { code: 'no-speech' });
+      return;
+    }
+
+    setVoiceError((r && r.error) || 'Transcription failed.', {
+      code: (r && r.code) || 'transcription-failed',
+      needsT3Setup: !!(r && r.needsT3Setup),
+    });
+  } catch (err) {
+    if (gen !== voiceOpGen) return;
+    setVoiceError((err && err.message) || 'Transcription failed.', { code: 'transcription-failed' });
+  }
+}
+
+if (typeof window.pet.onVoicePreview === 'function') {
+  window.pet.onVoicePreview(ev => {
+    if (!ev || ev.sessionId !== voiceSessionId) return;
+    if (voicePhase !== 'recording' && voicePhase !== 'transcribing') return;
+    voicePreview = { committed: String(ev.committed || ''), tentative: String(ev.tentative || '') };
+    updateVoicePreviewDom();
+  });
+}
+
 function populateComposerProjects(preferredKey = '') {
-  const sel = document.getElementById('cmpProj');
+  const sel = document.getElementById('dockProj');
   if (!sel) return;
   if (!composerProjectsLoaded && !composerProjects.length) {
-    sel.innerHTML = '<option value="" disabled selected>Loading projects…</option>';
+    sel.innerHTML = '<option value="" disabled selected>Loading…</option>';
     return;
   }
   const multiEnv = new Set(composerProjects.map(p => p.envId)).size > 1;
@@ -446,67 +1145,68 @@ function populateComposerProjects(preferredKey = '') {
     const label = multiEnv && !p.isLocal ? `${p.name} (${p.envLabel})` : p.name;
     return `<option value="${esc(p.key)}">${esc(label)}</option>`;
   });
-  opts.push('<option value="scratch">Scratch (new folder)</option>');
+  opts.push('<option value="scratch">Scratch</option>');
   sel.innerHTML = opts.join('');
   const hasOption = v => !!v && [...sel.options].some(o => o.value === v);
   if (composerUserPicked && hasOption(composerSelected)) sel.value = composerSelected;
   else if (hasOption(preferredKey)) sel.value = preferredKey;
+  else if (hasOption(composerSelected)) sel.value = composerSelected;
   else if (composerProjects.length) sel.value = composerProjects[0].key;
   else sel.value = 'scratch';
   composerSelected = sel.value;
 }
 
-function updateComposerAuthUi() {
-  const auth = document.getElementById('cmpAuth');
-  if (auth) auth.hidden = !!composerActionsEnabled;
-  positionBubble();
-}
-
-function setComposerStatus(msg, isError = false) {
-  const hint = document.getElementById('cmpHint');
-  if (!hint) return;
-  hint.textContent = msg;
-  hint.classList.toggle('error', !!isError);
-}
-
-function closeComposer({ keepDraft = true } = {}) {
-  if (!composing) return;
-  const ta = document.getElementById('cmpPrompt');
-  if (ta) composerDraft = keepDraft ? ta.value : '';
-  const sel = document.getElementById('cmpProj');
-  if (composerUserPicked && sel && sel.value) composerSelected = sel.value;
-  else if (!keepDraft) { composerSelected = ''; composerUserPicked = false; }
-  composing = false;
-  composerSending = false;
-  bubbleHtml = '';
-  bubble.classList.remove('composing');
-  if (!sprite.matches(':hover') && !bubble.matches(':hover')) {
+function releaseMouseIfIdle() {
+  if (dockMode !== 'idle' || drag) return;
+  if (!sprite.matches(':hover') && !bubble.matches(':hover') && !(dock && dock.matches(':hover'))) {
     hovering = false;
     window.pet.mouse(false);
+    syncBubble();
   }
-  syncBubble();
+}
+
+function closeDockInput({ keepDraft = true } = {}) {
+  if (dockMode === 'idle') return;
+  const ta = document.getElementById('dockInput');
+  if (ta) composerDraft = keepDraft ? ta.value : '';
+  const sel = document.getElementById('dockProj');
+  if (composerUserPicked && sel && sel.value) composerSelected = sel.value;
+  else if (!keepDraft) { composerSelected = ''; composerUserPicked = false; }
+  dockMode = 'idle';
+  composerSending = false;
+  composerError = '';
+  cancelVoiceDictation();
+  renderDockIdle();
+  releaseMouseIfIdle();
 }
 
 async function submitComposer({ openInT3 = false } = {}) {
-  if (!composing || composerSending) return;
-  if (!composerProjectsLoaded) {
-    setComposerStatus('Loading projects…');
+  if (dockMode !== 'compose' || composerSending) return;
+  if (voicePhase === 'recording') {
+    voiceSubmitAfter = { openInT3 };
+    stopVoiceDictation();
     return;
   }
-  const ta = document.getElementById('cmpPrompt');
-  const sel = document.getElementById('cmpProj');
-  const sendBtn = document.getElementById('cmpSend');
-  const openBtn = document.getElementById('cmpOpen');
+  if (voicePhase === 'preparing' || voicePhase === 'transcribing') {
+    voiceSubmitAfter = { openInT3 };
+    return;
+  }
+  if (!composerProjectsLoaded) {
+    await ensureComposerProjects();
+    if (dockMode !== 'compose') return;
+  }
+  const ta = document.getElementById('dockInput');
+  const sel = document.getElementById('dockProj');
   const prompt = ta ? ta.value.trim() : '';
-  const pickedKey = sel ? sel.value : 'scratch';
+  const pickedKey = (sel && sel.value) || composerSelected || 'scratch';
   const picked = composerProjects.find(p => p.key === pickedKey);
   const scratch = pickedKey === 'scratch' || !picked;
 
+  composerError = '';
   composerSending = true;
-  if (sendBtn) sendBtn.disabled = true;
-  if (openBtn) openBtn.disabled = true;
   if (ta) ta.disabled = true;
-  setComposerStatus(prompt ? 'Starting thread…' : 'Opening in T3…');
+  renderComposeBar();
+  updateComposerBanners();
 
   try {
     const r = await window.pet.launchThread({
@@ -520,85 +1220,82 @@ async function submitComposer({ openInT3 = false } = {}) {
       composerDraft = '';
       composerSelected = '';
       composerUserPicked = false;
-      closeComposer({ keepDraft: false });
+      closeDockInput({ keepDraft: false });
       react(prompt ? 'jumping' : 'waving', 1);
       note(prompt ? `Started: ${r.title || 'New thread'}` : 'Opened new thread in T3', 'ok');
       return;
     }
     if (r && r.needsActions) {
       composerActionsEnabled = false;
-      updateComposerAuthUi();
-      setComposerStatus('Enable Thread actions above first.', true);
+      composerError = '';
+      updateComposerBanners();
     } else {
-      setComposerStatus((r && r.error) || 'Could not start thread.', true);
+      composerError = (r && r.error) || 'Could not start thread.';
+      updateComposerBanners();
     }
   } catch (err) {
-    setComposerStatus((err && err.message) || 'Could not start thread.', true);
+    composerError = (err && err.message) || 'Could not start thread.';
+    updateComposerBanners();
   } finally {
     composerSending = false;
-    if (composing) {
-      if (sendBtn) sendBtn.disabled = false;
-      if (openBtn) openBtn.disabled = false;
-      if (ta) { ta.disabled = false; ta.focus(); }
+    if (dockMode === 'compose') {
+      renderComposeBar();
+      const inputEl = document.getElementById('dockInput');
+      if (inputEl) { inputEl.disabled = false; inputEl.focus(); }
     }
   }
 }
 
-async function openComposer() {
+function openComposer({ autoDictate = false, focusEnd = true } = {}) {
   clearTimeout(hoverEnterTimer);
   hoverEnterTimer = null;
   clearTimeout(hoverLeaveTimer);
-  const wasHidden = bubble.classList.contains('hidden');
-  const prevH = !wasHidden ? bubbleClip.getBoundingClientRect().height : 0;
-  composing = true;
+  if (dockMode === 'compose') {
+    window.pet.focusSelf();
+    const existingTa = document.getElementById('dockInput');
+    if (existingTa) existingTa.focus();
+    if (autoDictate && !isVoiceBusy()) startVoiceDictation({ standalone: false });
+    return;
+  }
+
+  dockMode = 'compose';
   composerSending = false;
-  bubbleHtml = '';
-  window.pet.mouse(true);
+  composerError = '';
   window.pet.focusSelf();
 
-  const icons = window.ICONS || {};
-  bubble.classList.remove('pinned', 'hover', 'hidden');
-  bubble.classList.add('composing');
-  lastBubbleMode = 'composing';
-  bubbleClip.innerHTML = `
-    <div class="head">
-      <span class="head-title">New thread</span>
-      <button type="button" class="close-btn" id="cmpClose" title="Cancel (Esc)">${icons.close || '×'}</button>
+  dock.className = 'compose';
+  dock.innerHTML = `
+    <textarea class="dock-input" id="dockInput" rows="1" placeholder="Ask T3 Code…"></textarea>
+    <div id="dockPreviewSlot"></div>
+    <div class="dock-banner" id="dockAuth" hidden>
+      <span>Enable Thread actions to start</span>
+      <button type="button" id="dockEnable">Enable</button>
     </div>
-    <div class="cmp">
-      <select class="cmp-select" id="cmpProj" aria-label="Project"></select>
-      <textarea class="cmp-prompt" id="cmpPrompt" rows="3" placeholder="Ask T3 Code… (Enter to start)"></textarea>
-      <div class="cmp-auth" id="cmpAuth" hidden>
-        <span>Needs Thread actions sign-in</span>
-        <button type="button" id="cmpEnable">Enable</button>
-      </div>
-      <div class="cmp-foot">
-        <span class="cmp-hint" id="cmpHint">Shift+↵ newline</span>
-        <div class="cmp-actions">
-          <button type="button" class="cmp-btn icon" id="cmpOpen" title="Start &amp; open in T3 Code">${icons.external || '↗'}</button>
-          <button type="button" class="cmp-btn primary" id="cmpSend">Start ↵</button>
-        </div>
-      </div>
-    </div>`;
+    <div class="dock-banner error" id="dockErr" hidden></div>
+    <div class="dock-bar" id="dockBar"></div>`;
 
-  populateComposerProjects();
-  updateComposerAuthUi();
-  const ta = document.getElementById('cmpPrompt');
-  const sel = document.getElementById('cmpProj');
+  const ta = document.getElementById('dockInput');
   ta.value = composerDraft;
-  ta.addEventListener('input', () => { composerDraft = ta.value; });
-  sel.addEventListener('change', () => { composerUserPicked = true; composerSelected = sel.value; ta.focus(); });
+  autoSizeComposerInput(ta);
+  ta.addEventListener('input', () => {
+    composerDraft = ta.value;
+    composerError = '';
+    autoSizeComposerInput(ta);
+    updateComposerBanners();
+  });
   ta.addEventListener('keydown', e => {
-    if (e.key === 'Escape') { e.preventDefault(); closeComposer({ keepDraft: true }); return; }
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      if (isVoiceBusy() || voicePhase === 'error') cancelVoiceDictation();
+      else closeDockInput({ keepDraft: true });
+      return;
+    }
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
       submitComposer({ openInT3: e.metaKey || e.ctrlKey });
     }
   });
-  document.getElementById('cmpClose').addEventListener('click', e => { e.stopPropagation(); closeComposer({ keepDraft: true }); });
-  document.getElementById('cmpSend').addEventListener('click', e => { e.stopPropagation(); submitComposer({ openInT3: false }); });
-  document.getElementById('cmpOpen').addEventListener('click', e => { e.stopPropagation(); submitComposer({ openInT3: true }); });
-  document.getElementById('cmpEnable').addEventListener('click', async e => {
+  document.getElementById('dockEnable').addEventListener('click', async e => {
     e.stopPropagation();
     const btn = e.currentTarget;
     composerEnabling = true;
@@ -606,61 +1303,88 @@ async function openComposer() {
     btn.textContent = 'Enabling…';
     try {
       const r = await window.pet.enableActions();
-      if (!composing) return;
+      if (dockMode !== 'compose') return;
       if (r && r.ok) {
         composerActionsEnabled = true;
-        updateComposerAuthUi();
-        setComposerStatus('Ready — press Enter to start');
+        composerError = '';
+        updateComposerBanners();
       } else {
-        setComposerStatus((r && r.error) || 'Sign-in cancelled.', true);
+        composerError = (r && r.error) || 'Sign-in cancelled.';
+        updateComposerBanners();
       }
     } finally {
       composerEnabling = false;
       btn.disabled = false;
       btn.textContent = 'Enable';
-      if (composing) {
+      if (dockMode === 'compose') {
         window.pet.focusSelf();
         ta.focus();
       }
     }
   });
 
-  positionBubble();
-  if (!wasHidden) animateBubbleHeight(prevH, true);
-  else clearBubbleAnim();
+  renderComposeBar();
+  updateComposerBanners();
   ta.focus();
-  ta.setSelectionRange(ta.value.length, ta.value.length);
+  if (focusEnd) ta.setSelectionRange(ta.value.length, ta.value.length);
 
-  try {
-    const info = await window.pet.launchProjects();
-    if (!composing || !info) return;
-    composerProjectsLoaded = true;
-    if (Array.isArray(info.projects)) composerProjects = info.projects;
-    composerActionsEnabled = info.actionsEnabled !== false;
-    populateComposerProjects(info.defaultProject || info.lastProject || '');
-    updateComposerAuthUi();
-  } catch {
-    if (!composing) return;
-    composerProjectsLoaded = true;
-    populateComposerProjects();
+  if (autoDictate) startVoiceDictation({ standalone: false });
+  ensureComposerProjects();
+}
+
+function openVoicePill() {
+  clearTimeout(hoverEnterTimer);
+  hoverEnterTimer = null;
+  clearTimeout(hoverLeaveTimer);
+  if (dockMode === 'compose') {
+    startVoiceDictation({ standalone: false });
+  } else {
+    startVoiceDictation({ standalone: true });
   }
 }
 
 if (typeof window.pet.onCompose === 'function') {
   window.pet.onCompose(() => openComposer());
 }
+if (typeof window.pet.onVoiceCompose === 'function') {
+  window.pet.onVoiceCompose(() => openVoicePill());
+}
 
-// ---------- placement: where the pet sits in its window, and where the bubble fits ----------
+// ---------- placement: pet, morphing below-pet dock, and status bubble above ----------
 let layout = null; // { x, y, w, h } of the pet inside this window, from the main process
 const petwrapEl = document.getElementById('petwrap');
+
+function positionDockAndPet() {
+  if (!layout || !dock) return;
+  const W = window.innerWidth;
+  const H = window.innerHeight;
+  const dw = dock.offsetWidth || (dockMode === 'idle' ? 96 : 260);
+  const dh = dock.offsetHeight || 30;
+  const gap = 6;
+  const naturalTop = layout.y + layout.h + gap;
+  const overflow = Math.max(0, (naturalTop + dh) - (H - 6));
+  const nextLift = dockMode === 'idle' ? 0 : Math.min(overflow, Math.max(0, layout.y - 8));
+  petLift = nextLift;
+  petwrapEl.style.transform = petLift > 0 ? `translateY(${-Math.round(petLift)}px)` : '';
+
+  const cx = layout.x + layout.w / 2;
+  const rawLeft = dockMode === 'idle' ? (cx - dw / 2) : (cx - dw * 0.78);
+  const left = Math.min(Math.max(rawLeft, 4), W - dw - 4);
+  const top = Math.min(Math.max(naturalTop - petLift, 4), H - dh - 4);
+  dock.style.left = `${Math.round(left)}px`;
+  dock.style.top = `${Math.round(top)}px`;
+  positionBubble();
+}
+
 function applyLayout(l) {
   if (!l) return;
   layout = l;
   petwrapEl.style.left = `${l.x}px`;
   petwrapEl.style.top = `${l.y}px`;
-  positionBubble();
+  positionDockAndPet();
 }
-/** Above the pet if it fits, else below; anchored to the edge facing the pet so height transitions never jitter the tail. */
+
+/** Status bubble above the pet if it fits, else below the dock; follows petLift seamlessly. */
 function positionBubble() {
   if (!layout) return;
   const W = window.innerWidth;
@@ -668,26 +1392,31 @@ function positionBubble() {
   const bw = bubble.offsetWidth || 286;
   const gap = 10;
   const cx = layout.x + layout.w / 2;
-  const spaceAbove = layout.y - gap - 4;
-  const spaceBelow = H - (layout.y + layout.h) - gap - 4;
+  const petTop = layout.y - petLift;
+  const dockBottom = dock
+    ? Math.max(layout.y + layout.h - petLift, (parseFloat(dock.style.top) || (layout.y + layout.h)) + (dock.offsetHeight || 30))
+    : (layout.y + layout.h - petLift);
+  const spaceAbove = petTop - gap - 4;
+  const spaceBelow = H - dockBottom - gap - 4;
   const prelimBh = bubble.offsetHeight || 120;
-  const below = spaceAbove < Math.min(prelimBh, 150) && spaceBelow > spaceAbove;
+  const below = spaceAbove < Math.min(prelimBh, 130) && spaceBelow > spaceAbove;
   const availH = below ? spaceBelow : spaceAbove;
-  bubble.style.setProperty('--rows-max-h', `${Math.max(84, Math.floor(availH - 84))}px`);
-  bubble.style.maxHeight = `${Math.max(120, Math.floor(availH))}px`;
+  bubble.style.setProperty('--rows-max-h', `${Math.max(76, Math.floor(availH - 84))}px`);
+  bubble.style.maxHeight = `${Math.max(110, Math.floor(availH))}px`;
   const left = Math.min(Math.max(cx - bw * 0.78, 4), W - bw - 4);
   const tail = Math.min(Math.max(cx - left, 22), bw - 22);
   bubble.style.left = `${Math.round(left)}px`;
   if (below) {
-    bubble.style.top = `${Math.round(layout.y + layout.h + gap)}px`;
+    bubble.style.top = `${Math.round(dockBottom + gap)}px`;
     bubble.style.bottom = 'auto';
   } else {
     bubble.style.top = 'auto';
-    bubble.style.bottom = `${Math.round(H - (layout.y - gap))}px`;
+    bubble.style.bottom = `${Math.round(H - (petTop - gap))}px`;
   }
   bubble.style.setProperty('--tail-x', `${Math.round(tail)}px`);
   bubble.classList.toggle('below', below);
 }
+renderDockIdle();
 window.pet.onLayout(applyLayout);
 window.pet.layout().then(applyLayout);
 
@@ -742,15 +1471,15 @@ function onTasks(p) {
   if (!override && mood.anim !== prevAnim) restart();
 }
 
-// ---------- mouse: capture only over the pet and bubble; drag; click ----------
+// ---------- mouse: capture only over the pet, status bubble, and dock; drag; click ----------
 function onEnterInteractive() {
   clearTimeout(hoverLeaveTimer);
   window.pet.mouse(true);
-  if (composing || hovering) return;
+  if (hovering) return;
   clearTimeout(hoverEnterTimer);
   hoverEnterTimer = setTimeout(() => {
     hoverEnterTimer = null;
-    if (drag || composing || hovering) return;
+    if (drag || hovering) return;
     if (!sprite.matches(':hover') && !bubble.matches(':hover')) return;
     hovering = true;
     syncBubble();
@@ -760,11 +1489,11 @@ function onLeaveInteractive() {
   clearTimeout(hoverEnterTimer);
   hoverEnterTimer = null;
   if (drag) return;
+  if (sprite.matches(':hover') || bubble.matches(':hover') || (dock && dock.matches(':hover'))) return;
   window.pet.mouse(false);
-  if (composing) return;
   clearTimeout(hoverLeaveTimer);
   hoverLeaveTimer = setTimeout(() => {
-    if (drag || composing) return;
+    if (drag) return;
     if (sprite.matches(':hover') || bubble.matches(':hover')) return;
     hovering = false;
     syncBubble();
@@ -774,18 +1503,69 @@ for (const el of [sprite, bubble]) {
   el.addEventListener('mouseenter', onEnterInteractive);
   el.addEventListener('mouseleave', onLeaveInteractive);
 }
+if (dock) {
+  dock.addEventListener('mouseenter', () => {
+    clearTimeout(hoverLeaveTimer);
+    clearTimeout(hoverEnterTimer);
+    hoverEnterTimer = null;
+    window.pet.mouse(true);
+  });
+  dock.addEventListener('mouseleave', onLeaveInteractive);
+  dock.addEventListener('click', e => {
+    const idleBtn = e.target.closest('[data-dock]');
+    if (idleBtn) {
+      e.stopPropagation();
+      const act = idleBtn.dataset.dock;
+      if (act === 'new') openComposer();
+      else if (act === 'voice') openVoicePill();
+      else if (act === 'tasks') window.pet.click();
+      return;
+    }
+    const vBtn = e.target.closest('[data-vact]');
+    if (vBtn) {
+      e.stopPropagation();
+      const act = vBtn.dataset.vact;
+      if (act === 'stop') stopVoiceDictation();
+      else if (act === 'cancel' || act === 'dismiss') cancelVoiceDictation();
+      else if (act === 'retry') {
+        const standalone = dockMode === 'voice';
+        voicePhase = 'idle';
+        voiceError = null;
+        startVoiceDictation({ standalone });
+      }
+      else if (act === 'mic-settings' && typeof window.pet.openMicSettings === 'function') window.pet.openMicSettings();
+      else if (act === 'open-t3' && typeof window.pet.focusT3 === 'function') window.pet.focusT3();
+      return;
+    }
+    const cBtn = e.target.closest('[data-cact]');
+    if (cBtn) {
+      e.stopPropagation();
+      const act = cBtn.dataset.cact;
+      if (act === 'voice') startVoiceDictation({ standalone: false });
+      else if (act === 'open') submitComposer({ openInT3: true });
+      else if (act === 'send') submitComposer({ openInT3: false });
+    }
+  });
+}
 window.addEventListener('keydown', e => {
-  if (composing && e.key === 'Escape') {
+  if (dockMode === 'idle') return;
+  if (e.key === 'Escape') {
     e.preventDefault();
-    closeComposer({ keepDraft: true });
+    if (isVoiceBusy() || voicePhase === 'error') cancelVoiceDictation();
+    else closeDockInput({ keepDraft: true });
+    return;
+  }
+  if (dockMode === 'voice' && voicePhase === 'recording' && (e.key === 'Enter' || e.key === ' ')) {
+    e.preventDefault();
+    stopVoiceDictation();
   }
 });
 window.addEventListener('blur', () => {
   clearTimeout(hoverEnterTimer);
   hoverEnterTimer = null;
   if (drag) return;
-  if (composing) {
-    if (!composerSending && !composerEnabling) closeComposer({ keepDraft: true });
+  if (dockMode !== 'idle') {
+    if (!composerSending && !composerEnabling && !isVoiceBusy()) closeDockInput({ keepDraft: true });
     return;
   }
   clearTimeout(hoverLeaveTimer);
@@ -809,6 +1589,7 @@ sprite.addEventListener('pointermove', e => {
   if (!drag.moved && Math.hypot(e.screenX - drag.sx, e.screenY - drag.sy) > 4) {
     drag.moved = true;
     sprite.classList.add('dragging');
+    if (dock) dock.classList.add('dragging');
   }
   if (drag.moved && (dx || dy)) {
     window.pet.drag(dx, dy);
@@ -828,8 +1609,9 @@ sprite.addEventListener('pointercancel', () => {
   const moved = drag.moved;
   drag = null;
   sprite.classList.remove('dragging');
+  if (dock) dock.classList.remove('dragging');
   if (moved) { override = null; restart(); window.pet.dragEnd(); }
-  if (!sprite.matches(':hover') && !bubble.matches(':hover')) {
+  if (!sprite.matches(':hover') && !bubble.matches(':hover') && !(dock && dock.matches(':hover'))) {
     clearTimeout(hoverLeaveTimer);
     hovering = false;
     window.pet.mouse(false);
@@ -841,6 +1623,7 @@ sprite.addEventListener('pointerup', e => {
   const moved = drag.moved;
   drag = null;
   sprite.classList.remove('dragging');
+  if (dock) dock.classList.remove('dragging');
   try {
     if (typeof sprite.hasPointerCapture !== 'function' || sprite.hasPointerCapture(e.pointerId)) {
       sprite.releasePointerCapture(e.pointerId);
@@ -850,8 +1633,8 @@ sprite.addEventListener('pointerup', e => {
     override = null;
     restart();
     window.pet.dragEnd();
-  } else if (composing) {
-    closeComposer({ keepDraft: true });
+  } else if (dockMode !== 'idle') {
+    closeDockInput({ keepDraft: true });
   } else {
     window.pet.click();
   }
@@ -870,12 +1653,6 @@ function note(text, kind) {
 }
 
 bubble.addEventListener('click', async e => {
-  if (composing) return;
-  if (e.target.closest('[data-new-thread]')) {
-    e.stopPropagation();
-    openComposer();
-    return;
-  }
   const btn = e.target.closest('[data-act]');
   const row = e.target.closest('[data-thread]');
   if (btn && row) {

@@ -9,7 +9,8 @@
 ## What it does
 
 - **Always-on live status + hover expansion.** Active, approval-needed, and blocked threads stay visible above your pet (capped cleanly at 5 rows), and hovering expands full details, quick actions, and finished threads.
-- **Start a new thread from your pet.** Hover the pet and click **+ New** (or pick **New thread…** from the menu bar) to launch a new T3 Code thread inline, defaulting to your most recently used project.
+- **Minimal below-pet quick dock & inline composer.** A compact pill beneath your pet (`New` | `Voice` | `Tasks`) morphs in place into a sleek borderless composer or voice recorder without covering your status bubble above the pet, defaulting to your most recently used project.
+- **Voice dictation inherited from T3 Code.** Click the waveform shortcut under your pet (or inside the composer, or **Dictate new thread…** in the menu bar) to capture audio and transcribe it directly through T3 Code's native transcription setup (local model with live streaming preview, configured cloud speech provider, or macOS Apple Speech, plus optional T3 transcript cleanup) with no duplicate voice settings in T3 Pet.
 - **Live T3 Code theme sync.** Automatically mirrors your active T3 Code theme, light/dark appearance, accent colors, and fonts in real time.
 - **Live task view across linked machines.** Running, waiting, failed and finished threads from this computer and from every environment you linked in T3 (for example your laptop and a desktop), grouped and labelled by machine.
 - **Nudges, not noise.** A badge and a system notification when a thread needs your approval or answer, finishes with a question for you, fails, or completes. Nothing for what was already true at start-up.

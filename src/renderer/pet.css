@@ -228,7 +228,10 @@ html, body {
 }
 #bubble .more:hover { color: var(--accent); }
 
-#petwrap { position: absolute; left: 0; top: 0; }
+#petwrap {
+  position: absolute; left: 0; top: 0;
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
 #sprite {
   background-repeat: no-repeat; cursor: grab;
   transform-origin: 50% 100%; transition: transform .25s ease;
@@ -272,69 +275,193 @@ html, body {
 #bubble .note.ok { color: var(--done); }
 #bubble .note.error { color: var(--fail); }
 
-/* inline quick new-thread composer inside pet bubble */
-#bubble.composing { cursor: default; }
-#bubble.composing #bubble-clip { padding: 9px 10px 9px; }
-#bubble .cmp { display: flex; flex-direction: column; gap: 7px; }
-#bubble .cmp-select {
-  width: 100%; box-sizing: border-box;
-  padding: 5px 8px; border-radius: 8px;
+/* ============================================================================
+   Morphing minimal capsule beneath the pet:
+   - idle:    compact 3-icon pill  [✎ | |ı|ı | ⌃]
+   - voice:   sleek single-row recording/transcribing pill
+   - compose: borderless auto-growing input + single compact action row
+   ============================================================================ */
+#dock {
+  position: absolute; left: 0; top: 0;
+  box-sizing: border-box;
+  background: var(--bubble-bg); color: var(--bubble-fg);
   border: 1px solid var(--bubble-border);
-  background: var(--qa-bg); color: var(--bubble-fg);
-  font: inherit; font-size: 11.5px; font-weight: 550; outline: none;
+  box-shadow: var(--bubble-shadow);
+  transition: opacity .16s ease, border-color .16s ease, background-color .16s ease;
 }
-#bubble .cmp-select:focus { border-color: var(--accent); }
-#bubble .cmp-prompt {
+#dock.dragging { opacity: .4; pointer-events: none; }
+
+/* 1. Idle pill */
+#dock.idle {
+  display: inline-flex; align-items: center;
+  height: 30px; padding: 3px 4px;
+  border-radius: 999px;
+  opacity: .88;
+  box-shadow: 0 6px 18px -4px rgba(0, 0, 0, 0.36), 0 1px 4px rgba(0, 0, 0, 0.22);
+}
+#dock.idle:hover { opacity: 1; }
+#dock .dock-sep {
+  width: 1px; height: 14px; background: var(--bubble-divider); flex: 0 0 1px; margin: 0 1px;
+}
+#dock .dock-btn {
+  width: 28px; height: 22px; border: 0; border-radius: 999px;
+  display: grid; place-items: center; padding: 0;
+  background: transparent; color: var(--bubble-fg2);
+  cursor: pointer; transition: background-color .12s ease, color .12s ease;
+}
+#dock .dock-btn:hover { background: var(--hover); color: var(--bubble-fg); }
+#dock .dock-btn svg { width: 14px; height: 14px; }
+
+/* 2. Voice-only capsule (recording / transcribing / error right below Scout) */
+#dock.voice {
+  display: flex; flex-direction: column; gap: 5px;
+  width: 252px; padding: 6px 7px 6px 11px;
+  border-radius: 17px;
+  opacity: 1;
+}
+#dock.voice.is-recording {
+  border-color: color-mix(in srgb, var(--fail) 45%, var(--bubble-border));
+}
+#dock.voice.is-error {
+  border-color: color-mix(in srgb, var(--fail) 45%, var(--bubble-border));
+}
+
+/* 3. Minimal inline composer below Scout */
+#dock.compose {
+  display: flex; flex-direction: column; gap: 6px;
+  width: 286px; padding: 9px 10px 7px;
+  border-radius: 15px;
+  opacity: 1;
+}
+#dock.compose.is-recording {
+  border-color: color-mix(in srgb, var(--fail) 45%, var(--bubble-border));
+}
+#dock .dock-input {
   width: 100%; box-sizing: border-box; resize: none;
-  padding: 7px 8px; border-radius: 9px;
-  border: 1px solid var(--bubble-border);
-  background: var(--qa-bg); color: var(--bubble-fg);
-  font: inherit; font-size: 12px; line-height: 1.4; outline: none;
+  min-height: 22px; max-height: 92px;
+  padding: 0 1px; border: 0;
+  background: transparent; color: var(--bubble-fg);
+  font: inherit; font-size: 12.5px; line-height: 1.42; outline: none;
   user-select: text;
+  scrollbar-width: thin;
 }
-#bubble .cmp-prompt::placeholder { color: var(--bubble-muted); }
-#bubble .cmp-prompt:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
-#bubble .cmp-auth {
+#dock .dock-input::placeholder { color: var(--bubble-muted); }
+#dock .dock-input:disabled { opacity: .6; }
+
+#dock .dock-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  min-height: 24px;
+}
+#dock .dock-proj-wrap {
+  position: relative; display: inline-flex; align-items: center;
+  min-width: 0; max-width: 162px; flex: 0 1 auto;
+}
+#dock .dock-proj {
+  appearance: none; -webkit-appearance: none;
+  max-width: 100%; min-width: 0;
+  padding: 3px 18px 3px 7px; border-radius: 999px;
+  border: 0; background: var(--hover); color: var(--bubble-fg2);
+  font: inherit; font-size: 11px; font-weight: 560; line-height: 1.3;
+  outline: none; cursor: pointer;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  transition: background-color .12s ease, color .12s ease;
+}
+#dock .dock-proj:hover, #dock .dock-proj:focus { color: var(--bubble-fg); }
+#dock .dock-proj option { background: var(--bubble-bg-solid); color: var(--bubble-fg); }
+#dock .dock-proj-wrap::after {
+  content: ""; position: absolute; right: 7px; top: 50%; margin-top: -2px;
+  width: 4px; height: 4px; pointer-events: none;
+  border-right: 1.3px solid var(--bubble-muted); border-bottom: 1.3px solid var(--bubble-muted);
+  transform: rotate(45deg);
+}
+
+#dock .dock-actions {
+  display: flex; align-items: center; gap: 4px; flex: 0 0 auto; margin-left: auto;
+}
+#dock .act-btn {
+  width: 24px; height: 24px; padding: 0; border: 0; border-radius: 999px;
+  display: grid; place-items: center;
+  background: transparent; color: var(--bubble-muted);
+  cursor: pointer; transition: background-color .12s ease, color .12s ease, filter .12s ease;
+}
+#dock .act-btn:hover { background: var(--hover); color: var(--bubble-fg); }
+#dock .act-btn svg { width: 13.5px; height: 13.5px; }
+#dock .act-btn.send {
+  background: var(--accent); color: var(--accent-fg, #ffffff);
+}
+#dock .act-btn.send:hover { filter: brightness(1.08); background: var(--accent); color: var(--accent-fg, #ffffff); }
+#dock .act-btn.stop {
+  background: var(--fail); color: var(--fail-fg, #ffffff);
+}
+#dock .act-btn.stop:hover { filter: brightness(1.08); background: var(--fail); color: var(--fail-fg, #ffffff); }
+#dock .act-btn:disabled { opacity: .45; cursor: default; filter: none; }
+
+/* Shared compact voice strip (used inside #dock.voice AND inside #dock.compose .dock-bar) */
+#dock .vstrip {
+  display: flex; align-items: center; gap: 7px; width: 100%; min-height: 24px;
+}
+#dock .vdot {
+  width: 7px; height: 7px; border-radius: 50%; flex: 0 0 7px;
+  background: var(--accent); animation: pulse 1.2s infinite;
+}
+#dock .vstrip.recording .vdot {
+  background: var(--fail); box-shadow: 0 0 0 3px var(--fail-soft);
+}
+#dock .vstrip.error .vdot { background: var(--fail); animation: none; }
+#dock .vlabel {
+  flex: 1; min-width: 0; font-size: 11px; font-weight: 560; color: var(--bubble-fg2);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+#dock .vstrip.error .vlabel { color: var(--fail); white-space: normal; line-height: 1.3; }
+#dock .vmeter {
+  flex: 1; min-width: 56px; height: 16px;
+  display: flex; align-items: center; justify-content: flex-end; gap: 2.5px;
+  overflow: hidden;
+}
+#dock .vmeter span {
+  width: 2px; height: 100%; border-radius: 999px; flex: 0 0 2px;
+  background: var(--bubble-fg); opacity: .36; transform: scaleY(.24);
+  transform-origin: center;
+  transition: transform 80ms ease-out, opacity 80ms ease-out;
+}
+#dock .vtime {
+  flex: 0 0 auto; font-size: 10.5px; font-variant-numeric: tabular-nums;
+  color: var(--bubble-muted); font-weight: 600;
+}
+#dock .vpill-btn {
+  flex: 0 0 auto; height: 22px; padding: 0 8px; border-radius: 999px;
+  border: 1px solid var(--bubble-border); background: var(--hover); color: var(--bubble-fg);
+  font: inherit; font-size: 10.5px; font-weight: 650; cursor: pointer;
+}
+#dock .vpill-btn:hover { border-color: var(--accent); }
+
+/* Subtle live streaming preview line (only visible while streaming words arrive) */
+#dock .vpreview {
+  font-size: 11px; line-height: 1.38; color: var(--bubble-fg);
+  max-height: 44px; overflow-y: auto; word-break: break-word;
+  padding-top: 4px; border-top: 1px solid var(--bubble-divider);
+}
+#dock .vpreview .tent { color: var(--bubble-muted); }
+
+/* Slim inline auth / status strip (only shown when needed) */
+#dock .dock-banner {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
-  padding: 6px 8px; border-radius: 8px;
+  padding: 5px 8px; border-radius: 9px;
   background: var(--need-soft); color: var(--bubble-fg);
-  border: 1px solid color-mix(in srgb, var(--need) 38%, transparent);
   font-size: 11px;
 }
-#bubble .cmp-auth button {
-  flex: 0 0 auto; border: 0; border-radius: 6px; padding: 3px 8px;
+#dock .dock-banner.error { background: var(--fail-soft); color: var(--fail); }
+#dock .dock-banner button {
+  flex: 0 0 auto; border: 0; border-radius: 999px; padding: 2px 8px;
   background: var(--need); color: var(--need-fg, #1d1300);
-  font: inherit; font-size: 11px; font-weight: 700; cursor: pointer;
+  font: inherit; font-size: 10.5px; font-weight: 700; cursor: pointer;
 }
-#bubble .cmp-auth button:disabled { opacity: .6; cursor: default; }
-#bubble .cmp-foot {
-  display: flex; align-items: center; justify-content: space-between; gap: 6px;
-}
-#bubble .cmp-hint {
-  font-size: 10.5px; color: var(--bubble-muted);
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0;
-}
-#bubble .cmp-hint.error { color: var(--fail); }
-#bubble .cmp-actions { display: flex; align-items: center; gap: 5px; flex: 0 0 auto; }
-#bubble .cmp-btn {
-  display: inline-flex; align-items: center; justify-content: center; gap: 4px;
-  height: 26px; padding: 0 9px; border-radius: 8px; border: 1px solid var(--bubble-border);
-  background: var(--hover); color: var(--bubble-fg);
-  font: inherit; font-size: 11.5px; font-weight: 600; cursor: pointer;
-}
-#bubble .cmp-btn:hover { border-color: var(--accent); }
-#bubble .cmp-btn.icon { width: 26px; padding: 0; color: var(--bubble-muted); }
-#bubble .cmp-btn.icon:hover { color: var(--bubble-fg); }
-#bubble .cmp-btn.icon svg { width: 13px; height: 13px; }
-#bubble .cmp-btn.primary {
-  background: var(--accent); color: var(--accent-fg, #ffffff); border-color: transparent;
-}
-#bubble .cmp-btn.primary:hover { filter: brightness(1.08); }
-#bubble .cmp-btn:disabled { opacity: .55; cursor: default; filter: none; }
+#dock .dock-banner button:disabled { opacity: .6; cursor: default; }
 
 @media (prefers-reduced-motion: reduce) {
-  #bubble, #bubble.animating #bubble-clip { transition: none !important; }
+  #petwrap, #bubble, #bubble.animating #bubble-clip { transition: none !important; }
   #bubble.mode-enter .rows-scroll,
-  #bubble.mode-enter .cmp,
   #bubble.mode-enter .new-btn { animation: none !important; }
+  #dock .vmeter span { transition: none !important; }
+  #dock .vdot { animation: none !important; }
 }

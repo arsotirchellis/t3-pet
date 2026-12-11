@@ -1,6 +1,6 @@
 {
   "name": "t3-pet",
-  "version": "0.4.4",
+  "version": "0.5.0",
   "description": "A desktop pet for T3 Code: shows your running and waiting threads on every linked machine, nudges you when a task needs a decision or finishes, and hatches new Codex-compatible pets with GPT image models.",
   "main": "src/main.js",
   "scripts": {
@@ -111,7 +111,8 @@
       "entitlements": "build/entitlements.mac.plist",
       "entitlementsInherit": "build/entitlements.mac.plist",
       "extendInfo": {
-        "LSUIElement": true
+        "LSUIElement": true,
+        "NSMicrophoneUsageDescription": "T3 Pet uses your microphone to dictate messages and transcribe them through T3 Code."
       }
     },
     "dmg": {

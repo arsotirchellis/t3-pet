@@ -14,6 +14,7 @@ const builder = require('../src/builder');
 const codexAppServer = require('../src/codex-appserver');
 const watcher = require('../src/watcher');
 const { TaskSource } = require('../src/tasks');
+const voice = require('../src/voice');
 
 function withTempDir(prefix, fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -1866,6 +1867,408 @@ function testBubbleModel() {
   console.log('bubble-model checks passed');
 }
 
+// ============================================================================
+// 11. src/voice.js + T3Client voice methods
+// ============================================================================
+async function testVoice() {
+  const {
+    encodeSpeechPcmRequest,
+    decodeSpeechPcmRequest,
+    encodeSpeechWav,
+    clipDraftWindow,
+    mergeSpeechWords,
+    readChromiumLocalStorage,
+    readT3VoiceConfig,
+    matchAppleLocale,
+    VoiceSessionManager,
+    VOICE_AUDIO_GRANT_KEY,
+    VOICE_CLEANUP_GRANT_KEY,
+    MAX_STREAM_CHUNK_BYTES,
+  } = voice;
+
+  // 11a. PCM request encode/decode round-trip & validation
+  const pcmF32 = new Float32Array([0, 0.5, -0.5, 1.0, -1.0, 0.25]);
+  const pcmBytes = new Uint8Array(pcmF32.buffer);
+  const sampleOpts = {
+    speechLanguage: 'en',
+    speechTranslateToEnglish: false,
+    speechCustomWords: [{ term: 'T3 Code', aliases: ['tee three'] }],
+    speechRemoveFillerWords: true,
+    speechSilenceFiltering: true,
+  };
+  const encoded = encodeSpeechPcmRequest(pcmBytes, sampleOpts);
+  const decoded = decodeSpeechPcmRequest(encoded);
+  assert.deepStrictEqual(decoded.options, sampleOpts);
+  assert.deepStrictEqual(Buffer.from(decoded.pcm), Buffer.from(pcmBytes));
+  assert.throws(() => encodeSpeechPcmRequest(new Uint8Array(0), sampleOpts), /Invalid PCM/);
+  assert.throws(() => encodeSpeechPcmRequest(new Uint8Array(3), sampleOpts), /Invalid PCM/);
+
+  // 11b. WAV encoding (16 kHz mono 16-bit PCM + clamping/NaN safety)
+  const wavPcm = new Float32Array([0, 1.5, -1.5, NaN]);
+  const wav = encodeSpeechWav(new Uint8Array(wavPcm.buffer));
+  assert.strictEqual(Buffer.from(wav.subarray(0, 4)).toString('ascii'), 'RIFF');
+  assert.strictEqual(Buffer.from(wav.subarray(8, 12)).toString('ascii'), 'WAVE');
+  const wavView = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
+  assert.strictEqual(wavView.getUint16(22, true), 1, 'mono channel');
+  assert.strictEqual(wavView.getUint32(24, true), 16000, '16 kHz sample rate');
+  assert.strictEqual(wavView.getUint16(34, true), 16, '16-bit samples');
+  assert.strictEqual(wavView.getInt16(44, true), 0);
+  assert.strictEqual(wavView.getInt16(46, true), 32767);
+  assert.strictEqual(wavView.getInt16(48, true), -32767);
+  assert.strictEqual(wavView.getInt16(50, true), 0);
+
+  // 11c. Draft window clipping & custom word merging
+  const longDraft = 'a'.repeat(2000) + 'TARGET' + 'b'.repeat(2000);
+  const clipped = clipDraftWindow(longDraft, { start: 2000, end: 2006 });
+  assert.strictEqual(clipped.text.slice(clipped.selection.start, clipped.selection.end), 'TARGET');
+  assert.strictEqual(clipped.selection.start, 1024);
+
+  const mergedWords = mergeSpeechWords(
+    [{ term: 'T3 Pet', aliases: ['tee three pet', 'T3 Pet'] }],
+    [{ term: 't3 pet', aliases: ['ignored dup'] }, { term: 'Scout', aliases: [] }],
+    ['Scout', 't3-pet', 't3-pet', '  ']
+  );
+  assert.strictEqual(mergedWords.speechCustomWords.length, 2);
+  assert.deepStrictEqual(mergedWords.speechCustomWords[0], { term: 'T3 Pet', aliases: ['tee three pet'] });
+  assert.deepStrictEqual(mergedWords.speechHints, ['t3-pet']);
+
+  // 11d. Apple locale matching
+  assert.strictEqual(matchAppleLocale(['en-US', 'el-GR', 'fr-FR'], 'el'), 'el-GR');
+  assert.strictEqual(matchAppleLocale(['en-US', 'el-GR'], 'el_gr'), 'el-GR');
+
+  // 11e. Pure-JS Chromium LevelDB reader + readT3VoiceConfig
+  await withTempDir('t3pet-voice-ldb-', root => {
+    const t3Dir = path.join(root, 'userdata');
+    const appDataDir = path.join(root, 'appdata');
+    const ldbDir = path.join(appDataDir, 't3code-v2', 'Local Storage', 'leveldb');
+    fs.mkdirSync(t3Dir, { recursive: true });
+    fs.mkdirSync(ldbDir, { recursive: true });
+
+    fs.writeFileSync(path.join(t3Dir, 'client-settings.json'), JSON.stringify({
+      speechLanguage: 'el',
+      speechTranslateToEnglish: true,
+      speechCustomWords: [{ term: 'Antigravity', aliases: ['anti gravity'] }],
+      speechSilenceFiltering: false,
+      speechStreaming: true,
+      speechRemoveFillerWords: false,
+      speechCorrectionWord: 'scratch that',
+      speechPostProcessingPrompt: { mode: 'custom', customInstructions: 'Keep Greek terms.' },
+    }));
+    fs.writeFileSync(path.join(t3Dir, 'settings.json'), JSON.stringify({
+      speechModelId: 'handy-computer/parakeet-unified-en-0.6b-gguf',
+      speechProjectCustomWords: [{ term: 'CodexPet', aliases: [] }],
+      speechPostProcessingModelSelection: { provider: 'openai', model: 'gpt-4o-mini' },
+    }));
+
+    // Build a valid LevelDB CURRENT + MANIFEST-000001 + 000003.log with CRC32C checksums
+    const crcTable = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+      let c = i;
+      for (let b = 0; b < 8; b++) c = (c & 1) ? ((c >>> 1) ^ 0x82f63b78) : (c >>> 1);
+      crcTable[i] = c >>> 0;
+    }
+    const crc32c = bytes => {
+      let c = 0xffffffff;
+      for (let i = 0; i < bytes.length; i++) c = crcTable[(c ^ bytes[i]) & 255] ^ (c >>> 8);
+      return (c ^ 0xffffffff) >>> 0;
+    };
+    const maskCrc = c => ((((c >>> 15) | (c << 17)) + 0xa282ead8) >>> 0);
+    const varint = n => {
+      const out = [];
+      let v = n;
+      while (v >= 128) { out.push((v & 127) | 128); v = Math.floor(v / 128); }
+      out.push(v);
+      return Buffer.from(out);
+    };
+    const logRecord = payload => {
+      const typeAndPayload = Buffer.concat([Buffer.from([1]), payload]);
+      const hdr = Buffer.alloc(7);
+      hdr.writeUInt32LE(maskCrc(crc32c(typeAndPayload)), 0);
+      hdr.writeUInt16LE(payload.length, 4);
+      hdr[6] = 1; // full record
+      return Buffer.concat([hdr, payload]);
+    };
+    const kvEntry = (k, v) => {
+      const kb = Buffer.from(`_t3code://app\0\x01${k}`, 'latin1');
+      const vb = Buffer.from(`\x01${v}`, 'latin1');
+      return Buffer.concat([Buffer.from([1]), varint(kb.length), kb, varint(vb.length), vb]);
+    };
+
+    const grantPending = JSON.stringify({
+      pending: { id: 'g2', destination: { kind: 'cloud', environmentId: 'local', provider: 'openai' } },
+      previous: 'off',
+    });
+    const batchHdr = Buffer.alloc(12);
+    batchHdr.writeUInt32LE(1, 0); // seq low
+    batchHdr.writeUInt32LE(0, 4); // seq high
+    batchHdr.writeUInt32LE(3, 8); // 3 puts
+    const batch = Buffer.concat([
+      batchHdr,
+      kvEntry(VOICE_AUDIO_GRANT_KEY, grantPending),
+      kvEntry(`${VOICE_AUDIO_GRANT_KEY}:saved:g2`, 'true'),
+      kvEntry(VOICE_CLEANUP_GRANT_KEY, JSON.stringify('clean-grant-1')),
+    ]);
+
+    const manifestPayload = Buffer.concat([
+      varint(2), varint(3), // logNumber = 3
+      varint(3), varint(4), // nextFileNumber = 4
+      varint(4), varint(5), // lastSequence = 5
+    ]);
+    fs.writeFileSync(path.join(ldbDir, 'CURRENT'), 'MANIFEST-000001\n');
+    fs.writeFileSync(path.join(ldbDir, 'MANIFEST-000001'), logRecord(manifestPayload));
+    fs.writeFileSync(path.join(ldbDir, '000003.log'), logRecord(batch));
+
+    const storage = readChromiumLocalStorage(ldbDir);
+    assert.strictEqual(storage.get(`${VOICE_AUDIO_GRANT_KEY}:saved:g2`), 'true');
+
+    const cfg = readT3VoiceConfig({ t3Dir, appDataDir, projectName: 'MyRepo' });
+    assert.deepStrictEqual(cfg.destination, { kind: 'cloud', environmentId: 'local', provider: 'openai' });
+    assert.strictEqual(cfg.postProcessActive, true);
+    assert.strictEqual(cfg.options.speechLanguage, 'el');
+    assert.strictEqual(cfg.options.speechTranslateToEnglish, true);
+    assert.strictEqual(cfg.options.speechSilenceFiltering, false);
+    assert.strictEqual(cfg.options.speechRemoveFillerWords, false);
+    assert.strictEqual(cfg.options.speechCorrectionWord, 'scratch that');
+    assert.deepStrictEqual(cfg.options.speechHints, ['scratch that', 'MyRepo']);
+    assert.strictEqual(cfg.postProcessOptions.speechPostProcessingPrompt.mode, 'custom');
+  });
+
+  // 11f. T3Client.voiceCredential, voiceFetch (401 retry + path guard), voiceWebSocketUrl, cleanup
+  {
+    const revoked = [];
+    let issueCount = 0;
+    const client = new t3client.T3Client({ loadSecret: () => null, saveSecret: () => {} });
+    client.origin = () => 'http://127.0.0.1:41234';
+    client.cliAvailable = () => true;
+    client.issueSession = async args => {
+      issueCount++;
+      assert.ok(args.includes('orchestration:operate'), 'voice session must request orchestration:operate scope');
+      assert.ok(!args.includes('settings:write'), 'voice session must not request settings:write');
+      return { token: `vtok-${issueCount}`, sessionId: `vsid-${issueCount}`, expiresAt: new Date(Date.now() + 3600e3).toISOString() };
+    };
+    client.revokeSession = async sid => { revoked.push(sid); return true; };
+
+    await assert.rejects(() => client.voiceFetch('//evil.example/api/voice/status'), /Invalid T3 voice endpoint path/);
+    await assert.rejects(() => client.voiceFetch('/mcp'), /Invalid T3 voice endpoint path/);
+
+    let calls = 0;
+    await withMockFetch(async (url, opts) => {
+      calls++;
+      if (String(url).endsWith('/api/voice/status')) {
+        if (opts.headers.Authorization === 'Bearer vtok-1') return makeFakeResponse({ status: 401, body: '{}' });
+        return makeFakeResponse({ status: 200, body: JSON.stringify({ supported: true, state: 'ready' }) });
+      }
+      if (String(url).endsWith('/api/auth/websocket-ticket/media')) {
+        return makeFakeResponse({ status: 200, body: JSON.stringify({ ticket: 'ws-tkt-1' }) });
+      }
+      return makeFakeResponse({ status: 404, body: '{}' });
+    }, async () => {
+      const r = await client.voiceFetch('/api/voice/status');
+      assert.strictEqual(r.res.status, 200);
+      assert.strictEqual(issueCount, 2, 'must re-issue voice session once on 401');
+      assert.strictEqual(calls, 2);
+
+      const wsInfo = await client.voiceWebSocketUrl();
+      assert.strictEqual(wsInfo.url, 'ws://127.0.0.1:41234/ws/voice?wsTicket=ws-tkt-1');
+    });
+
+    await client.cleanup();
+    assert.ok(revoked.includes('vsid-2'), 'cleanup() must revoke active voice session');
+  }
+
+  // 11g. VoiceSessionManager: streaming WS happy path (frame splitting + backpressure + live preview + post-processing)
+  await withTempDir('t3pet-voice-mgr-', async root => {
+    const t3Dir = path.join(root, 'userdata');
+    const appDataDir = path.join(root, 'appdata');
+    fs.mkdirSync(t3Dir, { recursive: true });
+    fs.writeFileSync(path.join(t3Dir, 'client-settings.json'), JSON.stringify({ speechStreaming: true, speechLanguage: 'en' }));
+
+    const sentFrames = [];
+    let postProcessCalled = false;
+    class FakeWebSocket {
+      constructor(url) {
+        this.url = url;
+        this.listeners = new Map();
+        setImmediate(() => this._emit('open', {}));
+      }
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(fn);
+      }
+      _emit(type, ev) {
+        for (const fn of (this.listeners.get(type) || [])) fn(ev);
+      }
+      send(data) {
+        if (typeof data === 'string') {
+          const msg = JSON.parse(data);
+          if (msg.type === 'start') {
+            setImmediate(() => this._emit('message', { data: JSON.stringify({ type: 'ready' }) }));
+          } else if (msg.type === 'finish') {
+            setImmediate(() => this._emit('message', { data: JSON.stringify({ type: 'finished', text: 'hello from stream' }) }));
+          }
+        } else {
+          sentFrames.push(data.byteLength);
+          assert.ok(data.byteLength <= MAX_STREAM_CHUNK_BYTES, 'WS binary chunk must respect 64 KB server ceiling');
+          const rev = sentFrames.length;
+          setImmediate(() => this._emit('message', {
+            data: JSON.stringify({ type: 'update', revision: rev, text: { committed: 'hello', tentative: 'from' } }),
+          }));
+        }
+      }
+      close() {}
+    }
+
+    const fakeClient = {
+      serverRunning: () => true,
+      async voiceFetch(pathname) {
+        if (pathname === '/api/voice/status') {
+          return { res: { ok: true, status: 200 }, text: '', json: { supported: true, state: 'ready', model: 'Parakeet 0.6B', supportsStreaming: true } };
+        }
+        if (pathname === '/api/voice/post-process') {
+          postProcessCalled = true;
+          return { res: { ok: true, status: 200 }, text: '', json: { text: 'Hello from stream.' } };
+        }
+        return { res: { ok: false, status: 404 }, text: '', json: null };
+      },
+      async voiceWebSocketUrl() {
+        return { url: 'ws://127.0.0.1:3773/ws/voice?wsTicket=abc', origin: 'http://127.0.0.1:3773' };
+      },
+    };
+
+    const previews = [];
+    const mgr = new VoiceSessionManager({
+      client: fakeClient,
+      t3Dir,
+      appDataDir,
+      onPreview: p => previews.push(p),
+      WebSocketImpl: FakeWebSocket,
+    });
+
+    const st = await mgr.start({ projectName: 'Demo' });
+    assert.strictEqual(st.ok, true);
+    assert.strictEqual(st.streaming, true);
+    assert.strictEqual(st.label, 'Parakeet 0.6B');
+
+    // Feed a 100 KB chunk (> 64 KB limit) to verify automatic chunk splitting
+    const bigChunk = new Uint8Array(100000);
+    const fed = mgr.feed(st.sessionId, bigChunk);
+    assert.strictEqual(fed.ok, true);
+
+    const done = await mgr.finish(st.sessionId, { draft: '', selection: { start: 0, end: 0 } });
+    assert.strictEqual(done.ok, true);
+    assert.strictEqual(done.text, 'hello from stream');
+    assert.strictEqual(postProcessCalled, false, 'post-process must stay off without T3 cleanup grant');
+    assert.deepStrictEqual(sentFrames, [64000, 36000], 'oversized chunk must split cleanly at 64,000 bytes');
+    assert.ok(previews.length >= 1 && previews[0].committed === 'hello');
+
+    // 11h. Streaming WS mid-stream failure seamlessly falls back to batch POST /api/voice/transcribe
+    // (including waiting for background prepare and retrying transient `speech_busy`)
+    let batchAttempts = 0;
+    class FlakyWebSocket extends FakeWebSocket {
+      send(data) {
+        if (typeof data === 'string') {
+          const msg = JSON.parse(data);
+          if (msg.type === 'start') {
+            setImmediate(() => this._emit('message', { data: JSON.stringify({ type: 'ready' }) }));
+          }
+        } else {
+          setImmediate(() => this._emit('message', { data: JSON.stringify({ type: 'error', message: 'stream hiccup' }) }));
+        }
+      }
+    }
+    const batchClient = {
+      ...fakeClient,
+      async voiceFetch(pathname, opts) {
+        if (pathname === '/api/voice/transcribe') {
+          batchAttempts++;
+          if (batchAttempts === 1) {
+            return { res: { ok: false, status: 409 }, text: '{"reason":"speech_busy"}', json: { reason: 'speech_busy' } };
+          }
+          const dec = decodeSpeechPcmRequest(opts.body);
+          assert.strictEqual(dec.pcm.byteLength, 32000);
+          return { res: { ok: true, status: 200 }, text: '', json: { text: 'recovered via batch' } };
+        }
+        return fakeClient.voiceFetch(pathname, opts);
+      },
+    };
+    const mgr2 = new VoiceSessionManager({
+      client: batchClient,
+      t3Dir,
+      appDataDir,
+      WebSocketImpl: FlakyWebSocket,
+    });
+    const st2 = await mgr2.start();
+    assert.strictEqual(st2.ok, true);
+    mgr2.feed(st2.sessionId, new Uint8Array(32000));
+    await new Promise(r => setTimeout(r, 20)); // let WS error arrive before finish
+    const done2 = await mgr2.finish(st2.sessionId);
+    assert.strictEqual(done2.ok, true);
+    assert.strictEqual(done2.text, 'recovered via batch');
+    assert.strictEqual(batchAttempts, 2, 'batch transcribe must retry once on transient speech_busy');
+
+    // 11i. Auto-detect cloud provider fallback when local model is missing
+    let cloudEndpoint = '';
+    const cloudClient = {
+      serverRunning: () => true,
+      async voiceFetch(pathname) {
+        if (pathname === '/api/voice/status') return { res: { ok: true, status: 200 }, text: '', json: { supported: true, state: 'missing-model' } };
+        if (pathname === '/api/voice/cloud/keys') return { res: { ok: true, status: 200 }, text: '', json: { openai: true, xai: false, openrouter: false, elevenlabs: false } };
+        if (pathname.startsWith('/api/voice/cloud/')) {
+          cloudEndpoint = pathname;
+          return { res: { ok: true, status: 200 }, text: '', json: { text: 'cloud transcript' } };
+        }
+        return { res: { ok: false, status: 404 }, text: '', json: null };
+      },
+    };
+    const mgr3 = new VoiceSessionManager({ client: cloudClient, t3Dir, appDataDir });
+    const st3 = await mgr3.start();
+    assert.strictEqual(st3.ok, true);
+    assert.strictEqual(st3.label, 'OpenAI');
+    mgr3.feed(st3.sessionId, new Uint8Array(16000));
+    const done3 = await mgr3.finish(st3.sessionId);
+    assert.strictEqual(done3.ok, true);
+    assert.strictEqual(done3.text, 'cloud transcript');
+    assert.strictEqual(cloudEndpoint, '/api/voice/cloud/openai/transcribe');
+
+    // 11j. Apple Speech helper path & temp WAV cleanup
+    let seenWavPath = null;
+    const appleClient = {
+      serverRunning: () => true,
+      async voiceFetch(pathname) {
+        if (pathname === '/api/voice/status') return { res: { ok: true, status: 200 }, text: '', json: { supported: false, reason: 'none' } };
+        if (pathname === '/api/voice/cloud/keys') return { res: { ok: true, status: 200 }, text: '', json: { openai: false, xai: false } };
+        return { res: { ok: false, status: 404 }, text: '', json: null };
+      },
+    };
+    const mgr4 = new VoiceSessionManager({
+      client: appleClient,
+      t3Dir,
+      appDataDir,
+      findAppleSpeech: () => '/fake/t3-apple-speech',
+      execAppleSpeech: async (_bin, args) => {
+        if (args[0] === 'available') return { ok: true, value: 'en-US,el-GR' };
+        if (args[0] === 'prepare') return { ok: true, value: args[1] };
+        if (args[0] === 'transcribe') {
+          seenWavPath = args[2];
+          assert.ok(fs.existsSync(seenWavPath), 'temp wav file must exist during helper execution');
+          return { ok: true, value: 'apple speech text' };
+        }
+        return { ok: false, code: 'failed' };
+      },
+    });
+    const st4 = await mgr4.start();
+    assert.strictEqual(st4.ok, true);
+    assert.strictEqual(st4.label, 'Apple Speech');
+    mgr4.feed(st4.sessionId, new Uint8Array(16000));
+    const done4 = await mgr4.finish(st4.sessionId);
+    assert.strictEqual(done4.ok, true);
+    assert.strictEqual(done4.text, 'apple speech text');
+    assert.ok(seenWavPath && !fs.existsSync(seenWavPath), 'temp wav file must be cleaned up after transcribe');
+  });
+
+  console.log('voice checks passed');
+}
+
 async function runAll() {
   testSettingsUtil();
   testPets();
@@ -1877,6 +2280,7 @@ async function runAll() {
   await testTasks();
   testTheme();
   testBubbleModel();
+  await testVoice();
   console.log('all extended security & reliability checks passed');
 }
 

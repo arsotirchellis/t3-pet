@@ -14,6 +14,7 @@ const { IS_WIN, killTree } = require('./platform');
 const VERSION = require('../package.json').version;
 const READ_LABEL = 'T3 Pet (read-only)';
 const ACTIONS_LABEL = 'T3 Pet (actions)';
+const VOICE_LABEL = 'T3 Pet (voice)';
 const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
 const LOCAL_HOSTS = new Set(['127.0.0.1', '::1', '[::1]', 'localhost']);
 const WIN_SHELL_UNSAFE_RE = /["\r\n\0%&|<>^!]/;
@@ -91,8 +92,15 @@ function parseSseJsonRpc(text, expectedId) {
   return fallbackError;
 }
 
-async function fetchBoundedText(url, opts = {}, { timeoutMs = 30000, maxBytes = MAX_HTTP_BYTES } = {}) {
+async function fetchBoundedText(url, opts = {}, { timeoutMs = 30000, maxBytes = MAX_HTTP_BYTES, signal = null } = {}) {
   const ctl = new AbortController();
+  const onExternalAbort = () => ctl.abort(signal && signal.reason);
+  if (signal) {
+    if (signal.aborted) {
+      throw new McpError('Request cancelled', { code: 'aborted' });
+    }
+    signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
   const timer = setTimeout(() => ctl.abort(), timeoutMs);
   try {
     const res = await fetch(url, { ...opts, redirect: 'error', signal: ctl.signal });
@@ -137,9 +145,11 @@ async function fetchBoundedText(url, opts = {}, { timeoutMs = 30000, maxBytes = 
     return { res, text };
   } catch (e) {
     if (e instanceof McpError) throw e;
+    if (signal && signal.aborted) throw new McpError('Request cancelled', { code: 'aborted' });
     throw new McpError('T3 is not reachable: ' + (e && e.message ? e.message : String(e)), { code: 'unreachable' });
   } finally {
     clearTimeout(timer);
+    if (signal) signal.removeEventListener('abort', onExternalAbort);
   }
 }
 
@@ -334,6 +344,12 @@ class T3Client {
     this.issuingRead = null;
     this.enablingActions = null;
     this.activeSetupSessionId = null;
+    this.voiceCred = null;
+    this.issuingVoice = null;
+  }
+
+  get activeVoiceSessionId() {
+    return (this.voiceCred && this.voiceCred.sessionId) || null;
   }
 
   /** Forget the 60-second wait between token requests (the user clicked "Check again"). */
@@ -506,8 +522,98 @@ class T3Client {
   cleanup() {
     const sid = this.activeSetupSessionId;
     this.activeSetupSessionId = null;
-    if (sid) return this.revokeSession(sid);
-    return Promise.resolve(false);
+    const vsid = this.voiceCred && this.voiceCred.sessionId;
+    this.voiceCred = null;
+    const revokes = [];
+    if (sid) revokes.push(this.revokeSession(sid));
+    if (vsid && vsid !== sid) revokes.push(this.revokeSession(vsid));
+    if (!revokes.length) return Promise.resolve(false);
+    return Promise.allSettled(revokes).then(rs => rs.some(r => r.status === 'fulfilled' && r.value));
+  }
+
+  /**
+   * Short-lived in-memory T3 session with `orchestration:operate` scope for T3's voice API
+   * (`/api/voice/*` and `/ws/voice`). Issued lazily on first voice use and revoked on quit.
+   */
+  async voiceCredential({ forceNew = false } = {}) {
+    if (!forceNew && this.voiceCred && this.voiceCred.token) {
+      const exp = this.voiceCred.expiresAt ? Date.parse(this.voiceCred.expiresAt) : NaN;
+      if (!Number.isFinite(exp) || exp > Date.now() + 5 * 60e3) {
+        return this.voiceCred;
+      }
+    }
+    if (this.issuingVoice) return this.issuingVoice;
+    const p = (async () => {
+      if (!this.cliAvailable()) {
+        throw new McpError(`T3's command-line tool was not found at ${this.cliPath}. Restart or update T3 Code, then try again.`, { code: 'no_cli' });
+      }
+      const prev = this.voiceCred;
+      const cred = await this.issueSession(['--scope', 'orchestration:operate', '--ttl', '4h', '--label', VOICE_LABEL]);
+      this.voiceCred = cred;
+      if (prev && prev.sessionId && prev.sessionId !== cred.sessionId) {
+        this.revokeSession(prev.sessionId).catch(() => {});
+      }
+      this.log('Issued a temporary voice transcription session for T3 Pet.');
+      return cred;
+    })().finally(() => {
+      if (this.issuingVoice === p) this.issuingVoice = null;
+    });
+    this.issuingVoice = p;
+    return p;
+  }
+
+  /** Call a local T3 Code HTTP endpoint under `/api/` using the voice session (retries once on 401). */
+  async voiceFetch(pathname, { method = 'GET', headers = {}, body, timeoutMs = 30000, maxBytes = MAX_HTTP_BYTES, signal = null } = {}) {
+    if (typeof pathname !== 'string' || !pathname.startsWith('/api/') || pathname.startsWith('//')) {
+      throw new McpError('Invalid T3 voice endpoint path', { code: 'bad_request' });
+    }
+    let origin;
+    try {
+      origin = this.origin();
+    } catch (e) {
+      if (e instanceof McpError) throw e;
+      throw new McpError('T3 Code is not running. Open T3 Code first.', { code: 'unreachable' });
+    }
+    const url = new URL(pathname, origin);
+    if (url.origin !== origin) {
+      throw new McpError('Invalid T3 voice endpoint URL', { code: 'bad_origin' });
+    }
+
+    const runOnce = async cred => {
+      const reqHeaders = { ...headers, Authorization: `Bearer ${cred.token}` };
+      const opts = { method, headers: reqHeaders };
+      if (body !== undefined) opts.body = body;
+      return fetchBoundedText(url, opts, { timeoutMs, maxBytes, signal });
+    };
+
+    let cred = await this.voiceCredential();
+    let { res, text } = await runOnce(cred);
+    if (res.status === 401) {
+      if (this.voiceCred && this.voiceCred.token === cred.token) this.voiceCred = null;
+      cred = await this.voiceCredential({ forceNew: true });
+      ({ res, text } = await runOnce(cred));
+    }
+    if (res.status === 401) throw new McpError('T3 refused the voice session credential', { status: 401, code: 'unauthorized' });
+    if (res.status === 403) throw new McpError('T3 refused permission for voice transcription', { status: 403, code: 'forbidden' });
+    return { res, text, json: parseJsonObject(text) };
+  }
+
+  /** Request a one-time media WebSocket ticket and build the local `/ws/voice` WebSocket URL. */
+  async voiceWebSocketUrl({ signal = null } = {}) {
+    const { res, json, text } = await this.voiceFetch('/api/auth/websocket-ticket/media', {
+      method: 'POST',
+      timeoutMs: 15000,
+      signal,
+    });
+    if (!res.ok || !json || typeof json.ticket !== 'string' || !json.ticket) {
+      const msg = (json && json.message) || text.slice(0, 200) || `HTTP ${res.status}`;
+      throw new McpError(`Could not open live transcription socket (${msg})`, { status: res.status, code: 'bad_reply' });
+    }
+    const origin = this.origin();
+    const u = new URL('/ws/voice', origin);
+    u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:';
+    u.searchParams.set('wsTicket', json.ticket);
+    return { url: u.toString(), origin };
   }
 
   /** Read-only MCP client session (subject "mcp-client" is what T3's MCP endpoint accepts). */
@@ -729,6 +835,7 @@ module.exports = {
   McpError,
   READ_LABEL,
   ACTIONS_LABEL,
+  VOICE_LABEL,
   SESSION_ID_RE,
   t3Home,
   validateLocalOrigin,
