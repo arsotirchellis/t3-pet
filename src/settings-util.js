@@ -2,7 +2,6 @@
 // Shared by Electron main process and Node self-checks.
 
 const SAFE_ID_RE = /^[A-Za-z0-9._:@-]{1,200}$/;
-const NOTIFY_KEYS = ['done', 'failed', 'waiting', 'needs-reply'];
 const FALLBACK_PROVIDERS = new Set(['fal', 'venice']);
 const ALLOWED_PATCH_KEYS = [
   'motion',
@@ -12,8 +11,6 @@ const ALLOWED_PATCH_KEYS = [
   'remotePollMs',
   'lookbackHours',
   'dataSource',
-  'notify',
-  'sound',
   'autoFallback',
   'falModel',
   'veniceEditModel',
@@ -61,16 +58,6 @@ function normalizeBool(v, fallback) {
 
 function normalizeEnum(v, allowed, fallback) {
   return typeof v === 'string' && allowed.includes(v) ? v : fallback;
-}
-
-function normalizeNotify(v, fallback) {
-  const base = isPlainObject(fallback) ? fallback : { done: true, failed: true, waiting: true, 'needs-reply': true };
-  const src = isPlainObject(v) ? v : {};
-  const out = {};
-  for (const k of NOTIFY_KEYS) {
-    out[k] = typeof src[k] === 'boolean' ? src[k] : (typeof base[k] === 'boolean' ? base[k] : true);
-  }
-  return out;
 }
 
 function normalizeFallbackOrder(v, fallback) {
@@ -167,8 +154,6 @@ function normalizeSettings(raw, defaults = {}, { validateModelId = defaultValida
     lookbackHours: clampNumber(src.lookbackHours, 1, 8760, defLookbackHours, { int: true }),
     dataSource: normalizeEnum(src.dataSource, ['auto', 'database'], defDataSource),
     preciseLocalUnread: normalizeBool(src.preciseLocalUnread, def.preciseLocalUnread !== undefined ? def.preciseLocalUnread : true),
-    notify: normalizeNotify(src.notify, def.notify),
-    sound: normalizeBool(src.sound, def.sound !== undefined ? def.sound : true),
     autoFallback: normalizeBool(src.autoFallback, def.autoFallback !== undefined ? def.autoFallback : true),
     fallbackOrder: normalizeFallbackOrder(src.fallbackOrder, def.fallbackOrder),
     falModel: valModel(src.falModel, def.falModel),
@@ -218,9 +203,6 @@ function sanitizeSettingPatch(patch, current = {}, defaults = {}, { validateMode
       case 'normalizeSize':
         out.normalizeSize = normalizeBool(v, normalizeBool(cur.normalizeSize, def.normalizeSize !== undefined ? def.normalizeSize : true));
         break;
-      case 'sound':
-        out.sound = normalizeBool(v, normalizeBool(cur.sound, def.sound !== undefined ? def.sound : true));
-        break;
       case 'autoFallback':
         out.autoFallback = normalizeBool(v, normalizeBool(cur.autoFallback, def.autoFallback !== undefined ? def.autoFallback : true));
         break;
@@ -238,9 +220,6 @@ function sanitizeSettingPatch(patch, current = {}, defaults = {}, { validateMode
         break;
       case 'lookbackHours':
         out.lookbackHours = clampNumber(v, 1, 8760, clampNumber(cur.lookbackHours, 1, 8760, defLookbackHours, { int: true }), { int: true });
-        break;
-      case 'notify':
-        out.notify = normalizeNotify(v, normalizeNotify(cur.notify, def.notify));
         break;
       case 'falModel':
       case 'veniceEditModel':

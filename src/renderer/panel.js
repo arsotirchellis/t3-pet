@@ -37,7 +37,7 @@ $('#pinBtn').addEventListener('click', () => {
 $('#closeBtn').addEventListener('click', () => window.pet.close());
 $('#openT3').addEventListener('click', () => window.pet.focusT3());
 document.addEventListener('keydown', e => { if (e.key === 'Escape') window.pet.close(); });
-for (const [id, name] of [['#icoBellOff', 'bellOff'], ['#icoLink', 'link'], ['#icoShield', 'shield'], ['#icoBell', 'bell'], ['#icoPaw', 'paw'], ['#icoKey', 'key']]) $(id).innerHTML = ico(name);
+for (const [id, name] of [['#icoBellOff', 'bellOff'], ['#icoLink', 'link'], ['#icoShield', 'shield'], ['#icoPaw', 'paw'], ['#icoKey', 'key']]) $(id).innerHTML = ico(name);
 $('#openPets').innerHTML = ico('folder') + 'Open folder';
 document.querySelector('.ref-icon').innerHTML = ico('image');
 for (const el of document.querySelectorAll('[data-icon]')) el.innerHTML = ico(el.dataset.icon);
@@ -166,7 +166,7 @@ function taskParts(t, multiEnv) {
     ...(canMute ? [
       t.muted
         ? ['unmute', 'bell', `Unmute ${t.mutedBy === 'schedule' ? `schedule “${t.scheduleTitle}”` : `project “${t.project || 'this project'}”`}`]
-        : ['mute', 'bellOff', t.scheduleKey ? `Mute schedule “${t.scheduleTitle}” (no notifications)` : `Mute project “${t.project || 'this project'}” (no notifications)`],
+        : ['mute', 'bellOff', t.scheduleKey ? `Mute schedule “${t.scheduleTitle}” (hide from pet)` : `Mute project “${t.project || 'this project'}” (hide from pet)`],
     ] : []),
   ];
   return {
@@ -556,12 +556,10 @@ async function loadSettings() {
   for (const k of NUM) $('#' + k).value = S[k];
   $('#dataSource').value = S.dataSource || 'auto';
   $('#scale').value = S.scale;
-  $('#sound').checked = !!S.sound;
   $('#autoFallback').checked = !!S.autoFallback;
   $('#openAtLogin').checked = !!S.openAtLogin;
   $('#normalizeSize').checked = S.normalizeSize !== false;
   for (const b of $('#motionSeg').children) b.classList.toggle('on', b.dataset.v === (S.motion || 'calm'));
-  for (const el of document.querySelectorAll('[data-notify]')) el.checked = !!S.notify[el.dataset.notify];
   for (const k of ['fal', 'venice']) {
     const el = $('#' + k + 'State');
     el.textContent = S.keysSet[k] ? 'saved' : 'not set';
@@ -663,7 +661,7 @@ $('#scale').addEventListener('change', e => {
 });
 $('#showPet').addEventListener('change', async e => applyPetVisibility(await window.pet.setPetVisible(e.target.checked, 'settings switch')));
 $('#resetPet').addEventListener('click', async () => { applyPetVisibility(await window.pet.resetPet()); say('The pet is back in the bottom-right corner.', 'ok'); });
-for (const id of ['sound', 'autoFallback', 'openAtLogin', 'normalizeSize']) $('#' + id).addEventListener('change', async e => {
+for (const id of ['autoFallback', 'openAtLogin', 'normalizeSize']) $('#' + id).addEventListener('change', async e => {
   await save({ [id]: e.target.checked });
   if (id === 'openAtLogin' && S) $('#openAtLogin').checked = !!S.openAtLogin;
 });
@@ -673,12 +671,6 @@ $('#motionSeg').addEventListener('click', e => {
   for (const x of $('#motionSeg').children) x.classList.toggle('on', x === b);
   save({ motion: b.dataset.v });
 });
-for (const el of document.querySelectorAll('[data-notify]')) {
-  el.addEventListener('change', () => {
-    const baseNotify = (S && S.notify) || {};
-    save({ notify: { ...baseNotify, [el.dataset.notify]: el.checked } });
-  });
-}
 for (const b of document.querySelectorAll('[data-savekey]')) {
   b.addEventListener('click', async () => {
     const name = b.dataset.savekey;

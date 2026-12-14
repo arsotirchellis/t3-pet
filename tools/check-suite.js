@@ -148,13 +148,15 @@ function testSettingsUtil() {
     lookbackHours: 0,
     apiConcurrency: 0,
     notify: null,
+    sound: false,
   }, defaults);
   assert.strictEqual(lowNorm.scale, 0.35);
   assert.strictEqual(lowNorm.pollMs, 3000);
   assert.strictEqual(lowNorm.remotePollMs, 5000);
   assert.strictEqual(lowNorm.lookbackHours, 1);
   assert.strictEqual(lowNorm.apiConcurrency, 1);
-  assert.deepStrictEqual(lowNorm.notify, { done: true, failed: true, waiting: true, 'needs-reply': true });
+  assert.strictEqual('notify' in lowNorm, false, 'removed notify setting is ignored');
+  assert.strictEqual('sound' in lowNorm, false, 'removed sound setting is ignored');
 
   // sanitizeSettingPatch
   const patched = sanitizeSettingPatch({
@@ -165,6 +167,8 @@ function testSettingsUtil() {
     t3DbPath: '/etc/passwd',
     t3App: '/evil.app',
     apiConcurrency: 999,
+    notify: { done: false },
+    sound: false,
     scale: 5,
     pollMs: 500,
     remotePollMs: 1000,
@@ -182,6 +186,8 @@ function testSettingsUtil() {
   assert.strictEqual('t3DbPath' in patched, false, 'disallowed key t3DbPath stripped');
   assert.strictEqual('t3App' in patched, false, 'disallowed key t3App stripped');
   assert.strictEqual('apiConcurrency' in patched, false, 'disallowed key apiConcurrency stripped');
+  assert.strictEqual('notify' in patched, false, 'removed key notify stripped');
+  assert.strictEqual('sound' in patched, false, 'removed key sound stripped');
   assert.strictEqual(patched.scale, 1);
   assert.strictEqual(patched.pollMs, 1500);
   assert.strictEqual(patched.remotePollMs, 5000);

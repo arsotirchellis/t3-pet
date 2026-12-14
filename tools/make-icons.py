@@ -4,7 +4,7 @@ The source is full-bleed 1:1 artwork (Scout Buddy, a matte ceramic & brushed-tit
 sci-fi binocular droid). This script frames it into an Apple G2 continuous
 squircle with subtle specular rim and writes:
   assets/icon-1024.png  (1024x1024 macOS HIG canvas: 824px squircle + drop shadow)
-  assets/icon.png       (512x512 tight squircle for README, windows, notifications, Windows tray)
+  assets/icon.png       (512x512 tight squircle for README, windows, Windows tray)
   assets/icon.ico       (16-256 multi-size Windows icon)
   assets/trayTemplate.png / @2x (18x18 / 36x36 crisp macOS menu bar template silhouette)
 

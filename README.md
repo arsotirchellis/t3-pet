@@ -13,8 +13,8 @@
 - **Voice dictation inherited from T3 Code.** Click the waveform shortcut under your pet (or inside the composer, or **Dictate new thread…** in the menu bar) to capture audio and transcribe it directly through T3 Code's native transcription setup (local model with live streaming preview, configured cloud speech provider, or macOS Apple Speech, plus optional T3 transcript cleanup) with no duplicate voice settings in T3 Pet.
 - **Live T3 Code theme sync.** Automatically mirrors your active T3 Code theme, light/dark appearance, accent colors, and fonts in real time.
 - **Live task view across linked machines.** Running, waiting, failed and finished threads from this computer and from every environment you linked in T3 (for example your laptop and a desktop), grouped and labelled by machine.
-- **Nudges, not noise.** A badge and a system notification when a thread needs your approval or answer, finishes with a question for you, fails, or completes. Nothing for what was already true at start-up.
-- **One click to the thread.** Click a task in the bubble, the panel or a notification and T3 opens that exact thread (`t3code://threads/<environment>/<thread>`), on whichever machine it runs.
+- **Nudges, not noise.** A badge and a pet speech bubble when a thread needs your approval or answer, finishes with a question for you, fails, or completes. Nothing for what was already true at start-up.
+- **One click to the thread.** Click a task in the bubble or the panel and T3 opens that exact thread (`t3code://threads/<environment>/<thread>`), on whichever machine it runs.
 - **Settle, mark unread, snooze** from the bubble or panel (optional, see [Thread actions](#thread-actions)).
 - **Scout & custom Codex pets.** Ships with **Scout** (a sci-fi explorer droid) as the default pet, with calm idle, working, asking, failed, and happy poses — or hatch your own pet from a description or reference image (every Codex pet works too).
 
@@ -34,8 +34,7 @@ Download the latest file from [Releases](https://github.com/arsotirchellis/t3-pe
   **T3 Pet** to Applications. The app is ad-hoc signed but not notarized (no paid Apple Developer ID
   yet), so on first launch macOS Gatekeeper will block it — open **System Settings → Privacy & Security**
   and choose **Open Anyway** (on older macOS releases before Sequoia 15, **right-click → Open** also
-  works). T3 Pet runs in the menu bar (no Dock icon). When macOS shows the *T3 Pet Notifications* banner,
-  choose **Allow**.
+  works). T3 Pet runs in the menu bar (no Dock icon).
 
 ### From source
 
@@ -54,9 +53,6 @@ they land in `dist/`.
 Works on **Windows** and **macOS**. On first start T3 Pet asks T3 for a read-only sign-in (no prompt;
 see below) and greets you with **Scout**, the default pet.
 
-- **Windows:** running from source adds a separate *T3 Pet (dev)* Start Menu shortcut
-  (`T3 Pet (dev).lnk`) so it never overwrites the installed app's *T3 Pet* shortcut; Windows needs a
-  Start Menu shortcut to show notifications under the app's name.
 - **macOS:** T3 Pet lives in the menu bar (no Dock icon). Its sign-ins and API keys are kept
   encrypted with a Keychain item named *T3 Pet Safe Storage*.
   - **Keychain prompt after an update.** The macOS build is ad-hoc signed (free signing, no Apple
@@ -65,9 +61,6 @@ see below) and greets you with **Scout**, the default pet.
     login password and choose **Always Allow**. Alternatively quit T3 Pet, delete that item in Keychain
     Access (or `security delete-generic-password -s "T3 Pet Safe Storage"`) and start it again: it
     creates a fresh item and signs in to T3 again by itself (you lose only saved FAL/Venice keys).
-  - **Notifications need a signed app.** The installed app is signed, so notifications work after you
-    allow them. When you run from source (`npm start`), Electron's development build is unsigned and
-    macOS shows no notifications; the pet's bubble and badge still show every update.
   - **Menu bar icon behind the notch.** On a MacBook with a camera notch and a full menu bar, macOS
     can hide the icon behind the notch. Right-click the pet for the same menu.
 
@@ -125,7 +118,7 @@ Some threads are noise, for example an automation that T3 runs every 30 minutes.
 - **In Settings → Muted projects and schedules:** a switch for each T3 scheduled task (with how often it
   runs) and each recent project, on every machine.
 
-A muted thread sends no notification and does not change the pet, its bubble or the badge. It still shows
+A muted thread does not change the pet, its bubble or the badge. It still shows
 under *Recent quiet threads* with a *Muted* tag, where the bell unmutes it. T3 Pet finds a schedule's
 threads by the schedule's own thread, or by the schedule's project and title.
 
@@ -193,10 +186,10 @@ npm run icons          # rebuild the app and tray icons from assets/brand/logo-s
 ```
 
 ```text
-src/main.js            Electron main: windows, tray, polling, notifications, IPC, encrypted secrets
+src/main.js            Electron main: windows, tray, polling, IPC, encrypted secrets
 src/t3client.js        T3 MCP client: read-only session, actions sign-in, tool calls
 src/tasks.js           task snapshot across machines and the state rules
-src/watcher.js         local T3 database reader (fallback + "last opened" times) and notification diff
+src/watcher.js         local T3 database reader (fallback + "last opened" times) and snapshot diff
 src/pets.js            finds Codex pets; the atlas contract
 src/builder.js         pet builder: Codex (app-server) → FAL → Venice, hatch-pet scripts
 src/codex-appserver.js minimal JSON-RPC client for `codex app-server`

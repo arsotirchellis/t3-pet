@@ -1,6 +1,6 @@
 // T3 Pet: a desktop companion for T3 Code. Shows a Codex-compatible pet that reacts to T3 threads
 // on this computer and on every linked environment.
-const { app, BrowserWindow, ipcMain, Tray, Menu, Notification, screen, safeStorage, nativeImage, nativeTheme, shell, dialog, powerMonitor, session, systemPreferences } = require('electron');
+const { app, BrowserWindow, ipcMain, Tray, Menu, screen, safeStorage, nativeImage, nativeTheme, shell, dialog, powerMonitor, session, systemPreferences } = require('electron');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
@@ -42,8 +42,6 @@ const DEFAULTS = {
   lookbackHours: 72,
   dataSource: 'auto',      // auto: T3's MCP tools (all machines), falling back to the local database
   preciseLocalUnread: true,
-  notify: { done: true, failed: true, waiting: true, 'needs-reply': true },
-  sound: true,
   autoFallback: true,
   fallbackOrder: ['fal', 'venice'],
   falModel: 'openai/gpt-image-2.6/sunburst/edit',
@@ -81,7 +79,6 @@ let pollTimer = null;
 let polling = false;
 let pollPromise = null;
 let repollRequested = false;
-let mutedUntil = 0;
 
 function loadSettings() {
   let text;
@@ -199,8 +196,6 @@ builder.on('update', st => send(panelWin, 'builder:update', st));
 builder.on('done', result => {
   send(panelWin, 'pets:list', petsPayload());
   if (result && result.ok && tray) tray.setContextMenu(trayMenu());
-  if (result && result.ok) toast('Your new pet hatched', `${result.petId} is ready (built with ${result.provider}).`, () => openPanel('pets'));
-  else toast('Pet build failed', (result && result.error) || 'Build failed.', () => openPanel('build'));
 });
 
 function send(win, channel, payload) {
@@ -531,41 +526,6 @@ function togglePanel(tab) {
   else openPanel(tab);
 }
 
-// ---------------- notifications ----------------
-const activeNotifications = new Set();
-function toast(title, body, onClick) {
-  if (!Notification.isSupported()) return;
-  const n = new Notification({
-    title: String(title || '').slice(0, 120),
-    body: String(body || '').slice(0, 240),
-    icon: ICON,
-    silent: !settings.sound,
-  });
-  if (activeNotifications.size >= 50) {
-    const oldest = activeNotifications.values().next().value;
-    if (oldest) activeNotifications.delete(oldest);
-  }
-  activeNotifications.add(n);
-  const cleanup = () => {
-    clearTimeout(gcTimer);
-    activeNotifications.delete(n);
-  };
-  const gcTimer = setTimeout(cleanup, 15 * 60_000);
-  if (typeof gcTimer.unref === 'function') gcTimer.unref();
-  n.once('close', cleanup);
-  n.once('failed', cleanup);
-  n.on('click', () => (onClick ? onClick() : focusT3()));
-  n.show();
-}
-
-const EVENT_TEXT = {
-  waiting: t => [`Needs your decision: ${t.title}`, t.detail || 'A request is waiting for you in T3.'],
-  'needs-reply': t => [`Asking you: ${t.title}`, t.detail || 'The task finished with a question for you.'],
-  failed: t => [`Failed: ${t.title}`, t.detail || 'The run failed. Open T3 to see why.'],
-  limited: t => [`Limited: ${t.title}`, t.detail || 'Usage limit reached.'],
-  done: t => [`Done: ${t.title}`, t.detail || 'The task finished.'],
-};
-
 // ---------------- polling ----------------
 function requestPoll() {
   if (polling) { repollRequested = true; return; }
@@ -594,16 +554,6 @@ async function poll() {
       send(petWin, 'tasks:update', payload);
       send(panelWin, 'tasks:update', payload);
       updateTray(mood);
-      if (Date.now() >= mutedUntil) {
-        for (const e of events) {
-          const allow = settings.notify[e.kind] !== undefined ? settings.notify[e.kind] : settings.notify.failed;
-          if (!allow || !EVENT_TEXT[e.kind]) continue;
-          const [title, body] = EVENT_TEXT[e.kind](e.thread);
-          const envId = e.thread.envId || localEnvironmentId();
-          const threadId = e.thread.id;
-          toast(e.thread.isLocal ? title : `${title} (${e.thread.envLabel})`, body, () => openThreadTarget(envId, threadId));
-        }
-      }
     } else {
       consecutivePollErrors++;
       if (consecutivePollErrors >= 3) lastGoodSnapshot = null;
@@ -684,11 +634,6 @@ function trayMenu() {
     { type: 'separator' },
     { label: petVisible() ? 'Hide pet' : 'Show pet', click: togglePet },
     { label: 'Bring pet back', click: resetPet },
-    { label: Date.now() < mutedUntil ? 'Unmute notifications' : 'Mute notifications for 1 hour', click: () => {
-      mutedUntil = Date.now() < mutedUntil ? 0 : Date.now() + 3600e3;
-      tray.setContextMenu(trayMenu());
-      if (mutedUntil) setTimeout(() => { if (tray && Date.now() >= mutedUntil) tray.setContextMenu(trayMenu()); }, 3600e3 + 1000);
-    } },
     { label: 'Settings', click: () => openPanel('settings') },
     { type: 'separator' },
     { label: 'Quit T3 Pet', click: () => { app.isQuitting = true; app.quit(); } },
@@ -1163,24 +1108,6 @@ function setLoginItem(on) {
   app.setLoginItemSettings({ openAtLogin: on, path: process.execPath, args: app.isPackaged ? [] : [app.getAppPath()] });
 }
 
-// Windows shows toasts reliably for an unpackaged app only with a Start Menu shortcut carrying our app id.
-function ensureWindowsShortcut() {
-  if (!IS_WIN || app.isPackaged) return; // the installer creates its own shortcut with the same app id
-  if (!process.env.APPDATA) return;
-  // A separate "(dev)" shortcut, so running from source never overwrites the installed app's shortcut.
-  const lnk = path.join(process.env.APPDATA, 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'T3 Pet (dev).lnk');
-  try {
-    shell.writeShortcutLink(lnk, fs.existsSync(lnk) ? 'replace' : 'create', {
-      target: process.execPath,
-      args: app.isPackaged ? '' : `"${app.getAppPath()}"`,
-      description: 'T3 Pet: desktop companion for T3 Code',
-      icon: path.join(ASSETS, 'icon.ico'),
-      iconIndex: 0,
-      appUserModelId: APP_ID,
-    });
-  } catch {}
-}
-
 app.on('web-contents-created', (_e, contents) => {
   contents.on('will-navigate', e => e.preventDefault());
   contents.on('will-redirect', e => e.preventDefault());
@@ -1267,7 +1194,6 @@ app.whenReady().then(() => {
   });
   nativeTheme.on('updated', () => { if (themeWatcher) themeWatcher.refresh(); });
   fs.mkdirSync(RUNS_DIR, { recursive: true });
-  ensureWindowsShortcut();
   tray = new Tray(trayImage());
   tray.setContextMenu(trayMenu());
   if (!IS_MAC) tray.on('click', () => togglePanel('tasks'));
@@ -1284,8 +1210,6 @@ app.whenReady().then(() => {
   if (petWin) petWin.once('ready-to-show', () => setTimeout(begin, 300));
   setTimeout(begin, 4000);
   // `--panel` or `--panel=<tasks|pets|build|settings>` opens the panel at start (handy while developing).
-  // `--test-notification` shows one sample notification (to check OS notification permissions).
-  if (process.argv.includes('--test-notification')) setTimeout(() => toast('T3 Pet test notification', 'If you can read this, notifications work.'), 1500);
   const panelArg = process.argv.find(a => a === '--panel' || a.startsWith('--panel='));
   if (panelArg) setTimeout(() => openPanel(panelArg.split('=')[1] || 'tasks'), 600);
 });
