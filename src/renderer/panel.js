@@ -354,12 +354,10 @@ function renderUpdate(state) {
   let title = '';
   let message = '';
   if (status === 'available' || status === 'check-error') {
-    title = state.preview ? `Update preview: ${version}` : `T3 Pet ${version} is available`;
-    message = state.preview
-      ? 'Preview mode only. No installer will be downloaded or installed.'
-      : state.canInstall
-        ? (state.platform === 'darwin' ? 'Open the disk image, then quit T3 Pet and replace it in Applications.' : 'Download and open the installer to update T3 Pet.')
-        : 'A newer release is available. Open the release page to get the installer.';
+    title = `T3 Pet ${version} is available`;
+    message = state.canInstall
+      ? (state.platform === 'darwin' ? 'Open the disk image, then quit T3 Pet and replace it in Applications.' : 'Download and open the installer to update T3 Pet.')
+      : 'A newer release is available. Open the release page to get the installer.';
   } else if (status === 'ready') {
     title = `T3 Pet ${version} is ready`;
     message = 'Restart T3 Pet to install the update.';
@@ -375,9 +373,6 @@ function renderUpdate(state) {
   } else if (status === 'opened-release') {
     title = `T3 Pet ${version} release opened`;
     message = 'Download the installer from the release page.';
-  } else if (status === 'preview') {
-    title = `Update preview: ${version}`;
-    message = state.message || 'Preview only. The installed app was not changed.';
   } else if (status === 'error' && state.available) {
     title = `Update to ${version} did not finish`;
     message = state.error || 'Try the update again.';
@@ -392,7 +387,6 @@ function renderUpdate(state) {
   else if (status === 'downloading') actionLabel = Number.isFinite(state.progress) ? `Downloading ${state.progress}%` : 'Downloading…';
   else if (status === 'opened' && state.canInstall) actionLabel = 'Open installer';
   else if (status === 'opened-release') actionLabel = 'View release';
-  else if (status === 'preview' || state.preview) actionLabel = 'Preview update';
   else if (status === 'error' && state.canInstall) actionLabel = 'Try again';
   else if (!state.canInstall) actionLabel = 'View release';
   for (const button of [$('#updateAction'), $('#updateSettingsAction')]) {
@@ -406,15 +400,12 @@ function renderUpdate(state) {
   checkButton.textContent = status === 'checking' ? 'Checking…' : (status === 'check-error' ? 'Try again' : 'Check for updates');
   const settings = $('#updateSettingsStatus');
   if (status === 'checking') settings.textContent = `Checking for a newer version of T3 Pet${current ? ` (you have ${current})` : ''}…`;
-  else if (status === 'available') settings.textContent = state.preview
-    ? `Previewing ${version}. No installer will be run in this local build.`
-    : `${version} is available${current ? ` (you have ${current})` : ''}.`;
+  else if (status === 'available') settings.textContent = `${version} is available${current ? ` (you have ${current})` : ''}.`;
   else if (status === 'ready') settings.textContent = `${version} is ready to install. Restart T3 Pet to finish.`;
   else if (status === 'installing') settings.textContent = 'Restarting T3 Pet to install the update…';
   else if (status === 'downloading') settings.textContent = `Downloading ${version}${Number.isFinite(state.progress) ? ` · ${state.progress}%` : ''}…`;
   else if (status === 'opened') settings.textContent = state.message || `The ${version} installer is open.`;
   else if (status === 'opened-release') settings.textContent = `The ${version} release page is open.`;
-  else if (status === 'preview') settings.textContent = 'Preview only. The installed app was not changed.';
   else if (status === 'check-error') settings.textContent = `Could not check for updates. ${state.error || 'Try again.'}`;
   else if (status === 'error') settings.textContent = state.error || 'Could not open the update. Try again.';
   else if (status === 'up-to-date') settings.textContent = `T3 Pet is up to date${current ? ` (${current})` : ''}.`;
@@ -444,7 +435,6 @@ async function openUpdate() {
     renderUpdate(state);
     if (state && state.status === 'opened') say('Installer opened. Follow its prompts to update T3 Pet.', 'ok');
     else if (state && state.status === 'opened-release') say('T3 Pet release page opened.', 'ok');
-    else if (state && state.status === 'preview') say('Preview only. No installer was started.', 'info');
     else if (state && state.status === 'error') say(state.error || 'Could not open the update.', 'error');
   } catch (error) {
     say(error && error.message ? error.message : 'Could not open the update.', 'error');

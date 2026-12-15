@@ -22,7 +22,7 @@ async function testMacUpdater() {
       cleaned = true;
     },
   });
-  updater.check();
+  assert.equal(typeof updater.check().catch, 'function', 'native checks support the startup promise contract');
   updater.check();
   assert.equal(checks, 1, 'overlapping checks must not start duplicate downloads');
   native.emit('update-available');

@@ -41,7 +41,7 @@ class MacUpdater extends EventEmitter {
 
   getState() { return { ...this.state }; }
 
-  check() {
+  async check() {
     if (['checking', 'downloading', 'ready', 'installing'].includes(this.state.status)) return this.getState();
     this.publish({ status: 'checking', error: null });
     try { this.autoUpdater.checkForUpdates(); }

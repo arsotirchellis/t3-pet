@@ -219,12 +219,6 @@ npm run test:pipeline  # offline pet build: synthetic images through the real ha
 npm run icons          # rebuild the app and tray icons from assets/brand/logo-source.png (Python + Pillow)
 ```
 
-On macOS, preview the update banner in a local source run without downloading or installing anything:
-
-```bash
-T3PET_UPDATE_PREVIEW=1 npm start -- --panel=tasks
-```
-
 ```text
 src/main.js            Electron main: windows, tray, polling, IPC, encrypted secrets
 src/t3client.js        T3 MCP client: read-only session, actions sign-in, tool calls

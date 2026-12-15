@@ -37,12 +37,6 @@ function compareVersions(left, right) {
   return a.prerelease.localeCompare(b.prerelease, undefined, { numeric: true });
 }
 
-function nextPatchVersion(value) {
-  const parsed = parseVersion(value);
-  if (!parsed) return '0.0.1';
-  return `${parsed.major}.${parsed.minor}.${parsed.patch + 1}`;
-}
-
 function assetNameFor(platform, arch, version) {
   if (platform === 'darwin' && ['arm64', 'x64'].includes(arch)) {
     return `T3-Pet-${version}-${arch}.dmg`;
@@ -95,7 +89,6 @@ function releaseInfo(release, currentVersion, platform, arch) {
     downloadUrl,
     sha256,
     canInstall: !!(available && asset && downloadUrl && sha256),
-    preview: false,
   };
 }
 
@@ -111,7 +104,7 @@ function publicReleaseInfo(info) {
 }
 
 class UpdateManager extends EventEmitter {
-  constructor({ app, shell, platform = process.platform, arch = process.arch, fetchImpl = globalThis.fetch, preview = false } = {}) {
+  constructor({ app, shell, platform = process.platform, arch = process.arch, fetchImpl = globalThis.fetch } = {}) {
     super();
     this.app = app;
     this.shell = shell;
@@ -119,7 +112,6 @@ class UpdateManager extends EventEmitter {
     this.arch = arch;
     this.fetchImpl = fetchImpl;
     this.currentVersion = app && typeof app.getVersion === 'function' ? app.getVersion() : '0.0.1';
-    this.preview = !!preview;
     this.checking = null;
     this.downloadPromise = null;
     this.info = null;
@@ -130,7 +122,6 @@ class UpdateManager extends EventEmitter {
       latestVersion: null,
       available: false,
       canInstall: false,
-      preview: false,
       releaseUrl: RELEASES_URL,
       progress: 0,
       error: null,
@@ -151,21 +142,6 @@ class UpdateManager extends EventEmitter {
   async check() {
     if (this.checking) return this.checking;
     if (this.downloadPromise) return this.getState();
-    if (this.preview && !this.app.isPackaged) {
-      const version = nextPatchVersion(this.currentVersion);
-      this.info = {
-        currentVersion: this.currentVersion,
-        latestVersion: version,
-        available: true,
-        releaseUrl: RELEASES_URL,
-        canInstall: false,
-        preview: true,
-        platform: this.platform,
-        arch: this.arch,
-      };
-      this.downloadPath = null;
-      return this.setState({ ...this.info, status: 'available', progress: 0, error: null, message: null });
-    }
     this.checking = Promise.resolve().then(async () => {
       this.setState({ status: 'checking', error: null });
       try {
@@ -221,9 +197,6 @@ class UpdateManager extends EventEmitter {
   }
 
   async performUpdate() {
-    if (this.preview && !this.app.isPackaged) {
-      return this.setState({ status: 'preview', message: 'Preview only. No installer was downloaded or opened.', error: null });
-    }
     if (!this.info || !this.info.available) return this.getState();
     if (this.downloadPath && fs.existsSync(this.downloadPath)) {
       try { return await this.openDownloadedInstaller(); }
@@ -319,7 +292,6 @@ module.exports = {
   assetNameFor,
   checksumForAsset,
   compareVersions,
-  nextPatchVersion,
   parseVersion,
   releaseInfo,
 };

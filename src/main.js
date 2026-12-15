@@ -1233,10 +1233,12 @@ app.whenReady().then(() => {
     shell,
     platform: process.platform,
     arch: process.arch,
-    preview: !app.isPackaged && process.env.T3PET_UPDATE_PREVIEW === '1',
   });
   updateManager.on('state', state => send(panelWin, 'updates:state', state));
-  const checkForUpdates = () => updateManager.check().catch(error => console.error('[updates]', error.message));
+  const checkForUpdates = async () => {
+    try { await updateManager.check(); }
+    catch (error) { console.error('[updates]', error.message); }
+  };
   setTimeout(checkForUpdates, 3500).unref();
   updateCheckTimer = setInterval(checkForUpdates, CHECK_INTERVAL_MS);
   updateCheckTimer.unref();

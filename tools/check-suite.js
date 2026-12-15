@@ -182,17 +182,7 @@ async function testUpdater() {
     assert.ok(releasePage.endsWith('/releases/tag/v0.5.2'));
   });
 
-  const previewManager = new UpdateManager({
-    app: { isPackaged: false, getVersion: () => '0.5.1' },
-    shell: {},
-    platform: 'darwin',
-    arch: 'arm64',
-    preview: true,
-  });
-  const preview = await previewManager.check();
-  assert.strictEqual(preview.preview, true);
-  assert.strictEqual(preview.latestVersion, '0.5.2');
-  assert.strictEqual((await previewManager.openUpdate()).status, 'preview', 'a local update preview never installs an app');
+
 }
 
 // ============================================================================
