@@ -53,19 +53,6 @@ function assetNameFor(platform, arch, version) {
   return null;
 }
 
-function isReleaseAssetUrl(value) {
-  try {
-    const url = new URL(value);
-    return url.protocol === 'https:'
-      && url.hostname === 'github.com'
-      && url.pathname.startsWith(`/${OWNER}/${REPO}/releases/download/`)
-      && !url.username
-      && !url.password;
-  } catch {
-    return false;
-  }
-}
-
 function checksumForAsset(body, asset) {
   const digest = typeof asset.digest === 'string' ? asset.digest.match(/^sha256:([a-f\d]{64})$/i) : null;
   if (digest) return digest[1].toLowerCase();
@@ -82,14 +69,15 @@ function releaseInfo(release, currentVersion, platform, arch) {
   }
   const current = parseVersion(currentVersion);
   const latest = parseVersion(release.tag_name);
-  if (!current || !latest) throw new Error('GitHub returned an invalid T3 Pet version.');
+  if (!current || !latest || latest.prerelease) throw new Error('GitHub returned an invalid stable T3 Pet version.');
 
   const available = compareVersions(latest.text, current.text) > 0;
   const assetName = available ? assetNameFor(platform, arch, latest.text) : null;
   const asset = assetName && Array.isArray(release.assets)
     ? release.assets.find(item => item && item.name === assetName)
     : null;
-  const downloadUrl = asset && isReleaseAssetUrl(asset.browser_download_url) ? asset.browser_download_url : null;
+  const expectedUrl = `https://github.com/${OWNER}/${REPO}/releases/download/${encodeURIComponent(release.tag_name)}/${assetName}`;
+  const downloadUrl = asset?.browser_download_url === expectedUrl ? expectedUrl : null;
   const sha256 = asset ? checksumForAsset(release.body, asset) : null;
   const releaseUrl = `https://github.com/${OWNER}/${REPO}/releases/tag/${encodeURIComponent(release.tag_name)}`;
 
@@ -113,7 +101,7 @@ function releaseInfo(release, currentVersion, platform, arch) {
 
 function installMessage(platform) {
   return platform === 'darwin'
-    ? 'The disk image is open. Drag T3 Pet into Applications to replace it.'
+    ? 'Quit T3 Pet, then drag the new copy from the disk image into Applications and reopen it.'
     : 'The installer is open. Follow its prompts to update T3 Pet.';
 }
 
@@ -132,10 +120,8 @@ class UpdateManager extends EventEmitter {
     this.fetchImpl = fetchImpl;
     this.currentVersion = app && typeof app.getVersion === 'function' ? app.getVersion() : '0.0.1';
     this.preview = !!preview;
-    this.checkedAt = 0;
     this.checking = null;
     this.downloadPromise = null;
-    this.release = null;
     this.info = null;
     this.downloadPath = null;
     this.state = {
@@ -162,7 +148,9 @@ class UpdateManager extends EventEmitter {
     return state;
   }
 
-  async check({ force = false } = {}) {
+  async check() {
+    if (this.checking) return this.checking;
+    if (this.downloadPromise) return this.getState();
     if (this.preview && !this.app.isPackaged) {
       const version = nextPatchVersion(this.currentVersion);
       this.info = {
@@ -176,47 +164,44 @@ class UpdateManager extends EventEmitter {
         arch: this.arch,
       };
       this.downloadPath = null;
-      return this.setState({ ...this.info, status: 'available', progress: 0, error: null });
+      return this.setState({ ...this.info, status: 'available', progress: 0, error: null, message: null });
     }
-    if (this.checking) return this.checking;
-    if (!force && this.checkedAt && Date.now() - this.checkedAt < CHECK_INTERVAL_MS) return this.getState();
-    if (this.state.status === 'downloading') return this.getState();
-
-    this.setState({ status: 'checking', currentVersion: this.currentVersion, error: null });
-    this.checking = (async () => {
+    this.checking = Promise.resolve().then(async () => {
+      this.setState({ status: 'checking', error: null });
       try {
         if (typeof this.fetchImpl !== 'function') throw new Error('This app cannot check for updates on this runtime.');
         const response = await this.fetchImpl(API_URL, {
           headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'T3-Pet-Updater' },
+          redirect: 'error',
           signal: AbortSignal.timeout(20_000),
         });
         if (!response.ok) throw new Error(`GitHub returned HTTP ${response.status}.`);
         const release = await response.json();
         const info = releaseInfo(release, this.currentVersion, this.platform, this.arch);
-        this.release = release;
+        if (info.downloadUrl !== this.info?.downloadUrl || info.sha256 !== this.info?.sha256) this.downloadPath = null;
         this.info = info;
-        this.downloadPath = null;
-        this.checkedAt = Date.now();
-        return this.setState({ ...publicReleaseInfo(info), progress: 0, error: null });
-      } catch (error) {
-        this.checkedAt = Date.now();
         return this.setState({
-          status: 'error',
-          currentVersion: this.currentVersion,
+          ...publicReleaseInfo(info),
+          canInstall: this.app.isPackaged && info.canInstall,
+          progress: 0,
+          error: null,
+          message: null,
+        });
+      } catch (error) {
+        return this.setState({
+          status: 'check-error',
           error: error && error.message ? error.message : 'Could not check for updates.',
-          releaseUrl: RELEASES_URL,
         });
       } finally {
         this.checking = null;
       }
-    })();
+    });
     return this.checking;
   }
 
   async openRelease() {
     const url = this.info && this.info.releaseUrl ? this.info.releaseUrl : RELEASES_URL;
     await this.shell.openExternal(url);
-    return this.setState({ status: 'opened-release', error: null });
   }
 
   async openDownloadedInstaller() {
@@ -227,97 +212,113 @@ class UpdateManager extends EventEmitter {
   }
 
   async openUpdate() {
+    if (this.checking) return this.getState();
+    if (this.downloadPromise) return this.downloadPromise;
+    this.downloadPromise = Promise.resolve().then(() => this.performUpdate()).finally(() => {
+      this.downloadPromise = null;
+    });
+    return this.downloadPromise;
+  }
+
+  async performUpdate() {
     if (this.preview && !this.app.isPackaged) {
       return this.setState({ status: 'preview', message: 'Preview only. No installer was downloaded or opened.', error: null });
     }
     if (!this.info || !this.info.available) return this.getState();
-    if (this.downloadPromise) return this.downloadPromise;
     if (this.downloadPath && fs.existsSync(this.downloadPath)) {
       try { return await this.openDownloadedInstaller(); }
       catch (error) { return this.setState({ status: 'error', available: true, canInstall: true, error: error.message }); }
     }
     if (!this.app.isPackaged || !this.info.canInstall) {
-      try { return await this.openRelease(); }
+      try {
+        await this.openRelease();
+        return this.setState({ status: 'opened-release', error: null });
+      }
       catch (error) { return this.setState({ status: 'error', available: true, error: error.message }); }
     }
 
-    this.downloadPromise = (async () => {
-      let tempDir = null;
-      let keepInstaller = false;
-      try {
-        this.setState({ status: 'downloading', progress: 0, error: null, message: null });
-        const response = await this.fetchImpl(this.info.downloadUrl, {
-          headers: { 'User-Agent': 'T3-Pet-Updater', Accept: 'application/octet-stream' },
-          redirect: 'follow',
-          signal: AbortSignal.timeout(10 * 60 * 1000),
-        });
-        if (!response.ok) throw new Error(`The installer download failed with HTTP ${response.status}.`);
-        const finalUrl = new URL(response.url || this.info.downloadUrl);
-        if (finalUrl.protocol !== 'https:' || !(finalUrl.hostname === 'github.com' || finalUrl.hostname.endsWith('.githubusercontent.com'))) {
+    return this.downloadInstaller();
+  }
+
+  async downloadInstaller() {
+    let tempDir = null;
+    let keepInstaller = false;
+    try {
+      this.setState({ status: 'downloading', progress: 0, error: null, message: null });
+      const request = {
+        headers: { 'User-Agent': 'T3-Pet-Updater', Accept: 'application/octet-stream' },
+        signal: AbortSignal.timeout(10 * 60 * 1000),
+      };
+      let response = await this.fetchImpl(this.info.downloadUrl, { ...request, redirect: 'manual' });
+      if ([301, 302, 303, 307, 308].includes(response.status)) {
+        const target = new URL(response.headers.get('location') || '', this.info.downloadUrl);
+        await response.body?.cancel();
+        if (target.protocol !== 'https:' || target.port || target.username || target.password
+          || !['release-assets.githubusercontent.com', 'objects.githubusercontent.com'].includes(target.hostname)) {
           throw new Error('The installer came from an unexpected download host.');
         }
-        if (!response.body) throw new Error('GitHub returned an empty installer download.');
-        const expectedLength = Number(response.headers.get('content-length')) || 0;
-        if (expectedLength > MAX_DOWNLOAD_BYTES || (this.info.assetSize && this.info.assetSize > MAX_DOWNLOAD_BYTES)) {
-          throw new Error('The installer is larger than the allowed download size.');
-        }
-
-        tempDir = await fs.promises.mkdtemp(path.join(this.app.getPath('temp'), 't3-pet-update-'));
-        const filePath = path.join(tempDir, this.info.assetName);
-        const hash = crypto.createHash('sha256');
-        let downloaded = 0;
-        let lastProgressAt = 0;
-        const manager = this;
-        const meter = new Transform({
-          transform(chunk, _encoding, callback) {
-            downloaded += chunk.length;
-            if (downloaded > MAX_DOWNLOAD_BYTES) return callback(new Error('The installer is larger than the allowed download size.'));
-            hash.update(chunk);
-            const now = Date.now();
-            if (now - lastProgressAt >= 200) {
-              lastProgressAt = now;
-              const progress = expectedLength > 0 ? Math.min(99, Math.floor((downloaded / expectedLength) * 100)) : null;
-              manager.setState({ status: 'downloading', progress, error: null });
-            }
-            callback(null, chunk);
-          },
-        });
-        await pipeline(
-          Readable.fromWeb(response.body),
-          meter,
-          fs.createWriteStream(filePath, { flags: 'wx', mode: 0o600 }),
-        );
-        const actualHash = hash.digest('hex');
-        if (actualHash !== this.info.sha256) throw new Error('The installer checksum did not match the published release. The download was removed.');
-
-        this.downloadPath = filePath;
-        keepInstaller = true;
-        return await this.openDownloadedInstaller();
-      } catch (error) {
-        return this.setState({
-          status: 'error',
-          available: true,
-          error: error && error.message ? error.message : 'Could not download the update.',
-        });
-      } finally {
-        if (!keepInstaller && tempDir) {
-          try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch {}
-        }
-        this.downloadPromise = null;
+        response = await this.fetchImpl(target.href, { ...request, redirect: 'error' });
       }
-    })();
-    return this.downloadPromise;
+      if (!response.ok) throw new Error(`The installer download failed with HTTP ${response.status}.`);
+      if (!response.body) throw new Error('GitHub returned an empty installer download.');
+      const expectedLength = Number(response.headers.get('content-length')) || 0;
+      if (expectedLength > MAX_DOWNLOAD_BYTES || (this.info.assetSize && this.info.assetSize > MAX_DOWNLOAD_BYTES)) {
+        throw new Error('The installer is larger than the allowed download size.');
+      }
+
+      tempDir = await fs.promises.mkdtemp(path.join(this.app.getPath('temp'), 't3-pet-update-'));
+      const filePath = path.join(tempDir, this.info.assetName);
+      const hash = crypto.createHash('sha256');
+      let downloaded = 0;
+      let lastProgressAt = 0;
+      const manager = this;
+      const meter = new Transform({
+        transform(chunk, _encoding, callback) {
+          downloaded += chunk.length;
+          if (downloaded > MAX_DOWNLOAD_BYTES) return callback(new Error('The installer is larger than the allowed download size.'));
+          hash.update(chunk);
+          const now = Date.now();
+          if (now - lastProgressAt >= 200) {
+            lastProgressAt = now;
+            const progress = expectedLength > 0 ? Math.min(99, Math.floor((downloaded / expectedLength) * 100)) : null;
+            manager.setState({ status: 'downloading', progress, error: null });
+          }
+          callback(null, chunk);
+        },
+      });
+      await pipeline(
+        Readable.fromWeb(response.body),
+        meter,
+        fs.createWriteStream(filePath, { flags: 'wx', mode: 0o600 }),
+      );
+      const actualHash = hash.digest('hex');
+      if (actualHash !== this.info.sha256) throw new Error('The installer checksum did not match the published release. The download was removed.');
+
+      this.downloadPath = filePath;
+      keepInstaller = true;
+      return await this.openDownloadedInstaller();
+    } catch (error) {
+      return this.setState({
+        status: 'error',
+        available: true,
+        error: error && error.message ? error.message : 'Could not download the update.',
+      });
+    } finally {
+      if (!keepInstaller && tempDir) {
+        try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch {}
+      }
+    }
   }
 }
 
 module.exports = {
   API_URL,
+  CHECK_INTERVAL_MS,
   RELEASES_URL,
   UpdateManager,
   assetNameFor,
   checksumForAsset,
   compareVersions,
-  isReleaseAssetUrl,
   nextPatchVersion,
   parseVersion,
   releaseInfo,

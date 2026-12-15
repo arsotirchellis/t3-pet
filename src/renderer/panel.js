@@ -353,12 +353,12 @@ function renderUpdate(state) {
 
   let title = '';
   let message = '';
-  if (status === 'available') {
+  if (status === 'available' || status === 'check-error') {
     title = state.preview ? `Update preview: ${version}` : `T3 Pet ${version} is available`;
     message = state.preview
       ? 'Preview mode only. No installer will be downloaded or installed.'
       : state.canInstall
-        ? (state.platform === 'darwin' ? 'Download the disk image, then drag T3 Pet to Applications.' : 'Download and open the installer to update T3 Pet.')
+        ? (state.platform === 'darwin' ? 'Open the disk image, then quit T3 Pet and replace it in Applications.' : 'Download and open the installer to update T3 Pet.')
         : 'A newer release is available. Open the release page to get the installer.';
   } else if (status === 'downloading') {
     title = `Downloading T3 Pet ${version}…`;
@@ -395,7 +395,7 @@ function renderUpdate(state) {
 
   const checkButton = $('#checkUpdates');
   checkButton.disabled = busy;
-  checkButton.textContent = status === 'checking' ? 'Checking…' : (status === 'error' && !state.available ? 'Try again' : 'Check for updates');
+  checkButton.textContent = status === 'checking' ? 'Checking…' : (status === 'check-error' ? 'Try again' : 'Check for updates');
   const settings = $('#updateSettingsStatus');
   if (status === 'checking') settings.textContent = `Checking for a newer version of T3 Pet${current ? ` (you have ${current})` : ''}…`;
   else if (status === 'available') settings.textContent = state.preview
@@ -405,7 +405,8 @@ function renderUpdate(state) {
   else if (status === 'opened') settings.textContent = state.message || `The ${version} installer is open.`;
   else if (status === 'opened-release') settings.textContent = `The ${version} release page is open.`;
   else if (status === 'preview') settings.textContent = 'Preview only. The installed app was not changed.';
-  else if (status === 'error') settings.textContent = state.error ? `Update check failed: ${state.error}` : 'Could not check for updates. Try again.';
+  else if (status === 'check-error') settings.textContent = `Could not check for updates. ${state.error || 'Try again.'}`;
+  else if (status === 'error') settings.textContent = state.error || 'Could not open the update. Try again.';
   else if (status === 'up-to-date') settings.textContent = `T3 Pet is up to date${current ? ` (${current})` : ''}.`;
   else settings.textContent = `T3 Pet${current ? ` ${current}` : ''}. Checks for new releases automatically.`;
 }
@@ -418,7 +419,7 @@ async function checkForUpdates() {
     const state = await window.pet.checkUpdates();
     renderUpdate(state);
     if (state && state.status === 'up-to-date') say(`T3 Pet is up to date${state.currentVersion ? ` (v${state.currentVersion})` : ''}.`, 'ok');
-    else if (state && state.status === 'error') say(state.error || 'Could not check for updates.', 'error');
+    else if (state && state.status === 'check-error') say(state.error || 'Could not check for updates.', 'error');
   } catch (error) {
     say(error && error.message ? error.message : 'Could not check for updates.', 'error');
   } finally {

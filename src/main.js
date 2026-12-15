@@ -14,7 +14,7 @@ const { TaskSource } = require('./tasks');
 const { VoiceSessionManager } = require('./voice');
 const { IS_WIN, IS_MAC, defaultPython, defaultT3App, openT3App, setMacDevLoginItem } = require('./platform');
 const { normalizeSettings, sanitizeSettingPatch, parseThreadKey, isSafeId } = require('./settings-util');
-const { UpdateManager } = require('./updater');
+const { CHECK_INTERVAL_MS, RELEASES_URL, UpdateManager } = require('./updater');
 
 const APP_ID = 'dev.t3pet.desktop';
 app.setName('T3 Pet');
@@ -638,7 +638,7 @@ function trayMenu() {
     { label: petVisible() ? 'Hide pet' : 'Show pet', click: togglePet },
     { label: 'Bring pet back', click: resetPet },
     { label: 'Settings', click: () => openPanel('settings') },
-    { label: 'Check for updates…', click: () => { openPanel('settings'); if (updateManager) updateManager.check({ force: true }); } },
+    { label: 'Check for updates…', click: () => { openPanel('settings'); if (updateManager) updateManager.check(); } },
     { type: 'separator' },
     { label: 'Quit T3 Pet', click: () => { app.isQuitting = true; app.quit(); } },
   ]);
@@ -927,14 +927,14 @@ handleIpc('actions:disable', 'panel', async () => {
 handleIpc('settings:get', 'panel', () => publicSettings());
 handleIpc('updates:get', 'panel', () => updateManager ? updateManager.getState() : { status: 'idle', currentVersion: app.getVersion(), available: false });
 handleIpc('updates:check', 'panel', async () => updateManager
-  ? updateManager.check({ force: true })
-  : { status: 'error', currentVersion: app.getVersion(), available: false, error: 'The update checker is starting.' });
+  ? updateManager.check()
+  : { status: 'check-error', currentVersion: app.getVersion(), available: false, error: 'The update checker is starting.' });
 handleIpc('updates:open', 'panel', async () => updateManager
   ? updateManager.openUpdate()
   : { status: 'error', currentVersion: app.getVersion(), available: false, error: 'The update checker is starting.' });
 handleIpc('updates:release', 'panel', async () => {
   if (updateManager) await updateManager.openRelease();
-  else await shell.openExternal('https://github.com/arsotirchellis/t3-pet/releases/latest');
+  else await shell.openExternal(RELEASES_URL);
   return { ok: true };
 });
 handleIpc('settings:set', 'panel', (_e, patch) => {
@@ -1221,7 +1221,7 @@ app.whenReady().then(() => {
   updateManager.on('state', state => send(panelWin, 'updates:state', state));
   const checkForUpdates = () => updateManager.check().catch(error => console.error('[updates]', error.message));
   setTimeout(checkForUpdates, 3500).unref();
-  updateCheckTimer = setInterval(checkForUpdates, 6 * 60 * 60 * 1000);
+  updateCheckTimer = setInterval(checkForUpdates, CHECK_INTERVAL_MS);
   updateCheckTimer.unref();
   tray = new Tray(trayImage());
   tray.setContextMenu(trayMenu());

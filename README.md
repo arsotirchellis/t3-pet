@@ -41,8 +41,8 @@ Download the latest file from [Releases](https://github.com/arsotirchellis/t3-pe
 T3 Pet checks the latest stable GitHub release when it starts and every six hours. When a new version
 is available, its task panel shows an **Update** button; **Settings → Updates** also has **Check for
 updates**. The button downloads the matching installer and verifies the SHA-256 checksum published
-with the release before opening it. On macOS, drag T3 Pet from the opened disk image into Applications;
-on Windows, follow the installer prompts. When running from source, the button opens the release page
+with the release before opening it. On macOS, quit T3 Pet, replace it in Applications with the copy
+from the disk image, and reopen it. On Windows, follow the installer prompts. When running from source, the button opens the release page
 instead of replacing the installed app.
 
 ### From source
@@ -215,6 +215,7 @@ tools/                 checks, probes, icon generator
 
 ## Privacy
 
+- Update checks request public release metadata directly from GitHub. Downloads use GitHub release assets.
 - For thread watching, T3 Pet talks only to your local T3 server (which relays to your linked
   environments).
 - When you hatch a pet, **Codex** (default) sends your prompt and any selected reference image through
