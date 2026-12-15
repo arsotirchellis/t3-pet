@@ -14,6 +14,7 @@ const { TaskSource } = require('./tasks');
 const { VoiceSessionManager } = require('./voice');
 const { IS_WIN, IS_MAC, defaultPython, defaultT3App, openT3App, setMacDevLoginItem } = require('./platform');
 const { normalizeSettings, sanitizeSettingPatch, parseThreadKey, isSafeId } = require('./settings-util');
+const { UpdateManager } = require('./updater');
 
 const APP_ID = 'dev.t3pet.desktop';
 app.setName('T3 Pet');
@@ -76,6 +77,8 @@ let snapshot = null;
 let lastGoodSnapshot = null;
 let consecutivePollErrors = 0;
 let pollTimer = null;
+let updateCheckTimer = null;
+let updateManager = null;
 let polling = false;
 let pollPromise = null;
 let repollRequested = false;
@@ -635,6 +638,7 @@ function trayMenu() {
     { label: petVisible() ? 'Hide pet' : 'Show pet', click: togglePet },
     { label: 'Bring pet back', click: resetPet },
     { label: 'Settings', click: () => openPanel('settings') },
+    { label: 'Check for updates…', click: () => { openPanel('settings'); if (updateManager) updateManager.check({ force: true }); } },
     { type: 'separator' },
     { label: 'Quit T3 Pet', click: () => { app.isQuitting = true; app.quit(); } },
   ]);
@@ -921,6 +925,18 @@ handleIpc('actions:disable', 'panel', async () => {
 });
 
 handleIpc('settings:get', 'panel', () => publicSettings());
+handleIpc('updates:get', 'panel', () => updateManager ? updateManager.getState() : { status: 'idle', currentVersion: app.getVersion(), available: false });
+handleIpc('updates:check', 'panel', async () => updateManager
+  ? updateManager.check({ force: true })
+  : { status: 'error', currentVersion: app.getVersion(), available: false, error: 'The update checker is starting.' });
+handleIpc('updates:open', 'panel', async () => updateManager
+  ? updateManager.openUpdate()
+  : { status: 'error', currentVersion: app.getVersion(), available: false, error: 'The update checker is starting.' });
+handleIpc('updates:release', 'panel', async () => {
+  if (updateManager) await updateManager.openRelease();
+  else await shell.openExternal('https://github.com/arsotirchellis/t3-pet/releases/latest');
+  return { ok: true };
+});
 handleIpc('settings:set', 'panel', (_e, patch) => {
   const clean = sanitizeSettingPatch(patch, settings, DEFAULTS, { validateModelId });
   if (!Object.keys(clean).length) return publicSettings();
@@ -1145,6 +1161,7 @@ app.on('before-quit', e => {
   app.isQuitting = true;
   if (petRecreateTimer) { clearTimeout(petRecreateTimer); petRecreateTimer = null; }
   if (petUnresponsiveTimer) { clearTimeout(petUnresponsiveTimer); petUnresponsiveTimer = null; }
+  if (updateCheckTimer) { clearInterval(updateCheckTimer); updateCheckTimer = null; }
   if (themeWatcher) { themeWatcher.close(); themeWatcher = null; }
   voice.dispose();
   builder.cancel();
@@ -1194,6 +1211,18 @@ app.whenReady().then(() => {
   });
   nativeTheme.on('updated', () => { if (themeWatcher) themeWatcher.refresh(); });
   fs.mkdirSync(RUNS_DIR, { recursive: true });
+  updateManager = new UpdateManager({
+    app,
+    shell,
+    platform: process.platform,
+    arch: process.arch,
+    preview: !app.isPackaged && process.env.T3PET_UPDATE_PREVIEW === '1',
+  });
+  updateManager.on('state', state => send(panelWin, 'updates:state', state));
+  const checkForUpdates = () => updateManager.check().catch(error => console.error('[updates]', error.message));
+  setTimeout(checkForUpdates, 3500).unref();
+  updateCheckTimer = setInterval(checkForUpdates, 6 * 60 * 60 * 1000);
+  updateCheckTimer.unref();
   tray = new Tray(trayImage());
   tray.setContextMenu(trayMenu());
   if (!IS_MAC) tray.on('click', () => togglePanel('tasks'));

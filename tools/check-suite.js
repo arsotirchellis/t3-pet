@@ -15,6 +15,7 @@ const codexAppServer = require('../src/codex-appserver');
 const watcher = require('../src/watcher');
 const { TaskSource } = require('../src/tasks');
 const voice = require('../src/voice');
+const updater = require('../src/updater');
 
 function withTempDir(prefix, fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -54,6 +55,75 @@ async function withMockFetch(mockImpl, fn) {
   } finally {
     globalThis.fetch = orig;
   }
+}
+
+// ============================================================================
+// 0. src/updater.js
+// ============================================================================
+async function testUpdater() {
+  const { API_URL, UpdateManager, assetNameFor, checksumForAsset, compareVersions, releaseInfo } = updater;
+  assert.strictEqual(compareVersions('0.5.10', '0.5.9'), 1);
+  assert.strictEqual(compareVersions('v0.5.1', '0.5.1'), 0);
+  assert.strictEqual(assetNameFor('darwin', 'arm64', '0.5.2'), 'T3-Pet-0.5.2-arm64.dmg');
+  assert.strictEqual(assetNameFor('win32', 'x64', '0.5.2'), 'T3-Pet-Setup-0.5.2.exe');
+  assert.strictEqual(assetNameFor('linux', 'x64', '0.5.2'), null);
+
+  const installer = Buffer.from('fake signed installer payload');
+  const digest = require('crypto').createHash('sha256').update(installer).digest('hex');
+  const assetName = 'T3-Pet-0.5.2-arm64.dmg';
+  const release = {
+    tag_name: 'v0.5.2',
+    published_at: '2026-01-01T00:00:00Z',
+    body: `## Checksums\n| File | SHA-256 |\n| --- | --- |\n| \`${assetName}\` | \`${digest}\` |`,
+    assets: [{
+      name: assetName,
+      size: installer.length,
+      browser_download_url: `https://github.com/arsotirchellis/t3-pet/releases/download/v0.5.2/${assetName}`,
+    }],
+  };
+  assert.strictEqual(checksumForAsset(release.body, release.assets[0]), digest);
+  const info = releaseInfo(release, '0.5.1', 'darwin', 'arm64');
+  assert.strictEqual(info.available, true);
+  assert.strictEqual(info.canInstall, true);
+  assert.strictEqual(info.latestVersion, '0.5.2');
+  assert.strictEqual(info.assetSize, installer.length);
+  assert.strictEqual(releaseInfo(release, '0.5.2', 'darwin', 'arm64').available, false);
+  assert.strictEqual(releaseInfo({ ...release, body: '' }, '0.5.1', 'darwin', 'arm64').canInstall, false, 'refuse an installer without a published checksum');
+  assert.strictEqual(releaseInfo({ ...release, assets: [{ ...release.assets[0], browser_download_url: 'https://example.com/installer.dmg' }] }, '0.5.1', 'darwin', 'arm64').canInstall, false, 'refuse release assets outside the official GitHub repo');
+
+  await withTempDir('t3pet-updater-', async tempDir => {
+    let openedPath = '';
+    const fetchImpl = async url => {
+      if (url === API_URL) return new Response(JSON.stringify(release), { status: 200, headers: { 'content-type': 'application/json' } });
+      return new Response(installer, { status: 200, headers: { 'content-length': String(installer.length) } });
+    };
+    const manager = new UpdateManager({
+      app: { isPackaged: true, getVersion: () => '0.5.1', getPath: () => tempDir },
+      shell: { openPath: async file => { openedPath = file; return ''; }, openExternal: async () => {} },
+      platform: 'darwin',
+      arch: 'arm64',
+      fetchImpl,
+    });
+    const checked = await manager.check({ force: true });
+    assert.strictEqual(checked.status, 'available');
+    assert.strictEqual(checked.canInstall, true);
+    const opened = await manager.openUpdate();
+    assert.strictEqual(opened.status, 'opened');
+    assert.ok(openedPath.endsWith(assetName));
+    assert.deepStrictEqual(require('fs').readFileSync(openedPath), installer, 'the verified installer is opened after download');
+  });
+
+  const previewManager = new UpdateManager({
+    app: { isPackaged: false, getVersion: () => '0.5.1' },
+    shell: {},
+    platform: 'darwin',
+    arch: 'arm64',
+    preview: true,
+  });
+  const preview = await previewManager.check();
+  assert.strictEqual(preview.preview, true);
+  assert.strictEqual(preview.latestVersion, '0.5.2');
+  assert.strictEqual((await previewManager.openUpdate()).status, 'preview', 'a local update preview never installs an app');
 }
 
 // ============================================================================
@@ -2276,6 +2346,8 @@ async function testVoice() {
 }
 
 async function runAll() {
+  await testUpdater();
+  console.log('update checks passed');
   testSettingsUtil();
   testPets();
   testPlatform();

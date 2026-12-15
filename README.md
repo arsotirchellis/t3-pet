@@ -36,6 +36,15 @@ Download the latest file from [Releases](https://github.com/arsotirchellis/t3-pe
   and choose **Open Anyway** (on older macOS releases before Sequoia 15, **right-click → Open** also
   works). T3 Pet runs in the menu bar (no Dock icon).
 
+### Updates
+
+T3 Pet checks the latest stable GitHub release when it starts and every six hours. When a new version
+is available, its task panel shows an **Update** button; **Settings → Updates** also has **Check for
+updates**. The button downloads the matching installer and verifies the SHA-256 checksum published
+with the release before opening it. On macOS, drag T3 Pet from the opened disk image into Applications;
+on Windows, follow the installer prompts. When running from source, the button opens the release page
+instead of replacing the installed app.
+
 ### From source
 
 Needs [Node.js](https://nodejs.org) 22.12 or newer.
@@ -183,6 +192,12 @@ npm run check          # state rules + database fallback, against synthetic data
 npm run snapshot       # print what the pet sees now (uses a temporary read-only session, then revokes it)
 npm run test:pipeline  # offline pet build: synthetic images through the real hatch-pet scripts
 npm run icons          # rebuild the app and tray icons from assets/brand/logo-source.png (Python + Pillow)
+```
+
+On macOS, preview the update banner in a local source run without downloading or installing anything:
+
+```bash
+T3PET_UPDATE_PREVIEW=1 npm start -- --panel=tasks
 ```
 
 ```text
