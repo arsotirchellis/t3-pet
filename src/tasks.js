@@ -15,6 +15,50 @@ const REMOTE_STALE_MAX_MS = 5 * 60e3;
 const TRANSIENT_MCP_CODES = new Set(['unreachable', 'rpc', 'bad_reply', 'session']);
 
 const REQUEST_TYPES = new Set(['approval_request', 'user_input_request', 'secret_request', 'link_request']);
+const ACCESS_RANK = {
+  'read-only': 0,
+  'approval-required': 1,
+  'auto-accept-edits': 2,
+  auto: 3,
+  'full-access': 4,
+};
+const LAUNCHABLE_MODES = new Set(['approval-required', 'auto-accept-edits', 'auto', 'full-access']);
+const ENV_LINK_APPROVED_RE = /environment link(?:'|\u2019)?s approved\s+([a-z-]+)\s+access/i;
+const ENV_LINK_ACCESS_RE = /environment link(?:'|\u2019)?s approved(?:\s+[a-z-]+)?\s+access|above the environment link/i;
+const THREAD_MODE_RE = /\bruns in\s+([a-z-]+)(?:\/[a-z-]+)?/i;
+
+function normalizeAccessMode(mode) {
+  if (typeof mode !== 'string') return null;
+  const clean = mode.trim().toLowerCase();
+  return Object.prototype.hasOwnProperty.call(ACCESS_RANK, clean) ? clean : null;
+}
+
+function accessRank(mode) {
+  const norm = normalizeAccessMode(mode);
+  return norm !== null ? ACCESS_RANK[norm] : -1;
+}
+
+function isLinkAccessLimited(envAccess, threadRuntimeMode) {
+  const envRank = accessRank(envAccess);
+  if (envRank < 0) return false;
+  if (envRank === 0) return true;
+  const threadRank = accessRank(threadRuntimeMode);
+  return threadRank >= 0 && envRank < threadRank;
+}
+
+function parseEnvLinkAccessError(message, { envLabel = '', envAccess = null, threadRuntimeMode = null } = {}) {
+  const msg = String(message || '');
+  if (!ENV_LINK_ACCESS_RE.test(msg)) return null;
+  const approvedMatch = ENV_LINK_APPROVED_RE.exec(msg);
+  const modeMatch = THREAD_MODE_RE.exec(msg);
+  const linkAccess = normalizeAccessMode(approvedMatch && approvedMatch[1]) || normalizeAccessMode(envAccess);
+  const threadMode = normalizeAccessMode(modeMatch && modeMatch[1]) || normalizeAccessMode(threadRuntimeMode);
+  return {
+    envLabel: envLabel || 'that machine',
+    linkAccess,
+    threadMode,
+  };
+}
 
 function isEnvHealthy(env) {
   return !!(env && (env.isLocal || (env.status === 'reachable' && !env.error)));
@@ -137,7 +181,14 @@ class TaskSource {
       const r = await this.client.call('t3_environment_links', {});
       this.envs = {
         localId: (r && r.environmentId) || this.readLocalEnvId(),
-        links: (r && r.links || []).map(l => ({ id: l.environmentId, label: l.label || l.environmentId.slice(0, 8), status: l.status, lastError: l.lastError })),
+        links: (r && r.links || []).map(l => ({
+          id: l.environmentId,
+          label: l.label || l.environmentId.slice(0, 8),
+          status: l.status,
+          access: normalizeAccessMode(l.access),
+          expiresAt: l.expiresAt || null,
+          lastError: l.lastError,
+        })),
       };
     } catch (e) {
       // When Linked Environments is turned off in T3 Code, t3_environment_links is not registered.
@@ -186,7 +237,7 @@ class TaskSource {
   envListFrom(envsObj) {
     if (envsObj && envsObj.localId) {
       return [
-        { id: envsObj.localId, label: os.hostname(), isLocal: true, status: 'reachable' },
+        { id: envsObj.localId, label: os.hostname(), isLocal: true, status: 'reachable', access: 'full-access' },
         ...(envsObj.links || []).map(l => ({ ...l, isLocal: false })),
       ];
     }
@@ -271,6 +322,15 @@ class TaskSource {
     const targetEnv = envId ? envs.find(e => e.id === envId) : envs.find(e => e.isLocal);
     const isRemote = !!(envId && targetEnv && !targetEnv.isLocal);
 
+    if (isRemote && targetEnv.access === 'read-only') {
+      const label = targetEnv.label || 'that machine';
+      const err = new Error(`${label} is linked with read-only access. Re-link it with higher access in T3 Code to start threads there.`);
+      err.code = 'link_access_denied';
+      err.envLabel = label;
+      err.linkAccess = 'read-only';
+      throw err;
+    }
+
     const firstLine = cleanPrompt.split(/\r?\n/).find(l => l.trim()) || '';
     const title = firstLine ? watcher.clip(firstLine, 64) : 'New thread';
     const args = {
@@ -283,7 +343,54 @@ class TaskSource {
     else args.projectId = projectId;
     if (cleanPrompt) args.message = cleanPrompt;
 
-    const r = await this.client.call('t3_thread_launch', args, 'actions');
+    let r;
+    try {
+      r = await this.client.call('t3_thread_launch', args, 'actions');
+    } catch (e) {
+      if (!isRemote) throw e;
+      const parsed = parseEnvLinkAccessError(e.message, {
+        envLabel: targetEnv && targetEnv.label,
+        envAccess: targetEnv && targetEnv.access,
+      });
+      const isLinkCeiling = !!parsed || (
+        e.toolCode === 'runtime_mode_escalation_denied'
+        && targetEnv && targetEnv.access && targetEnv.access !== 'full-access'
+      );
+      if (!isLinkCeiling) throw e;
+      const approved = (parsed && parsed.linkAccess) || normalizeAccessMode(targetEnv && targetEnv.access);
+      if (approved && LAUNCHABLE_MODES.has(approved) && approved !== 'full-access' && !args.runtimeMode) {
+        try {
+          r = await this.client.call('t3_thread_launch', {
+            ...args,
+            runtimeMode: approved,
+            clientRequestId: crypto.randomUUID(),
+          }, 'actions');
+        } catch (retryErr) {
+          this.envsAt = 0;
+          const retryParsed = parseEnvLinkAccessError(retryErr.message, {
+            envLabel: targetEnv && targetEnv.label,
+            envAccess: approved,
+          });
+          if (retryParsed || retryErr.toolCode === 'runtime_mode_escalation_denied') {
+            const label = (retryParsed && retryParsed.envLabel) || (targetEnv && targetEnv.label) || 'that machine';
+            const linkAccess = (retryParsed && retryParsed.linkAccess) || approved;
+            retryErr.code = 'link_access_denied';
+            retryErr.envLabel = label;
+            retryErr.linkAccess = linkAccess;
+            retryErr.message = `${label} is linked with ${linkAccess} access. Re-link it with higher access in T3 Code to start threads there.`;
+          }
+          throw retryErr;
+        }
+      } else {
+        this.envsAt = 0;
+        const label = (parsed && parsed.envLabel) || (targetEnv && targetEnv.label) || 'that machine';
+        e.code = 'link_access_denied';
+        e.envLabel = label;
+        e.linkAccess = approved || null;
+        e.message = `${label} is linked with ${approved || 'limited'} access. Re-link it with higher access in T3 Code to start threads there.`;
+        throw e;
+      }
+    }
     const threadId = (r && (r.threadId || (r.thread && (r.thread.threadId || r.thread.id)) || r.id)) || null;
     const resEnvId = (r && (r.environmentId || (r.thread && r.thread.environmentId))) || (targetEnv && targetEnv.id) || envId || null;
 
@@ -403,6 +510,8 @@ class TaskSource {
     const isChild = watcher.isChildThread(raw.threadId, raw)
       || (!!raw.parentThreadId && raw.relationshipToParent !== 'fork');
     const isDelegated = !!raw.delegatedFrom || /^thread:delegated-task/.test(String(raw.threadId || ''));
+    const runtimeMode = normalizeAccessMode(raw.runtimeMode);
+    const envAccess = env.isLocal ? 'full-access' : normalizeAccessMode(env.access);
     return {
       key: `${env.id}/${raw.threadId}`,
       id: raw.threadId,
@@ -414,6 +523,9 @@ class TaskSource {
       status: raw.status,
       runId: raw.latestRunId,
       updatedAt: raw.updatedAt,
+      runtimeMode,
+      envAccess,
+      linkAccessLimited: !env.isLocal && isLinkAccessLimited(envAccess, runtimeMode),
       settled: !!raw.settled,
       snoozed: !!raw.snoozed,
       pinned: !!raw.pinned,
@@ -508,7 +620,7 @@ class TaskSource {
     } catch (e) {
       return handleLocalMcpError(e);
     }
-    const local = { id: envs.localId, label: os.hostname(), isLocal: true, status: 'reachable' };
+    const local = { id: envs.localId, label: os.hostname(), isLocal: true, status: 'reachable', access: 'full-access' };
     const environments = [local, ...envs.links.map(l => ({ ...l, isLocal: false }))];
     const envById = new Map(environments.map(e => [e.id, e]));
 
@@ -725,7 +837,15 @@ class TaskSource {
     this.last = {
       ok: true, source: 'mcp', serverAlive: true, threads: out, counts: countStates(out), at: new Date().toISOString(),
       schedules, projects: [...projects.values()].sort((a, b) => a.name.localeCompare(b.name)),
-      environments: environments.map(e => ({ id: e.id, label: e.label, isLocal: e.isLocal, status: e.error ? 'error' : e.status, error: e.error || null, cached: !!e.cached })),
+      environments: environments.map(e => ({
+        id: e.id,
+        label: e.label,
+        isLocal: e.isLocal,
+        status: e.error ? 'error' : e.status,
+        access: e.isLocal ? 'full-access' : (e.access || null),
+        error: e.error || null,
+        cached: !!e.cached,
+      })),
     };
     return this.last;
   }
@@ -794,8 +914,28 @@ class TaskSource {
     try {
       await this.client.call('t3_thread_organize', args, 'actions');
     } catch (e) {
-      if (/no completed run/i.test(e.message)) e.message = "This thread hasn't finished a run yet, so it can't be marked unread or settled.";
-      else if (/escalation|above this caller/i.test(e.message)) e.message = 'T3 refused: the pet’s sign-in has a lower access level than this thread. Turn thread actions off and on again in Settings.';
+      const linkErr = parseEnvLinkAccessError(e.message, {
+        envLabel: t.envLabel,
+        envAccess: t.envAccess,
+        threadRuntimeMode: t.runtimeMode,
+      });
+      if (/no completed run/i.test(e.message)) {
+        e.message = "This thread hasn't finished a run yet, so it can't be marked unread or settled.";
+      } else if (linkErr || (!t.isLocal && t.linkAccessLimited && (e.toolCode === 'runtime_mode_escalation_denied' || /escalation|above/i.test(e.message)))) {
+        this.envsAt = 0;
+        const envLabel = (linkErr && linkErr.envLabel) || t.envLabel || 'that machine';
+        const linkAccess = (linkErr && linkErr.linkAccess) || t.envAccess || 'limited';
+        const threadMode = (linkErr && linkErr.threadMode) || t.runtimeMode || null;
+        e.code = 'link_access_denied';
+        e.envLabel = envLabel;
+        e.linkAccess = linkAccess;
+        e.threadMode = threadMode;
+        e.message = threadMode
+          ? `${envLabel} is linked with ${linkAccess} access, below this ${threadMode} thread. Re-link with Full access in T3 Code, or open it there.`
+          : `${envLabel} is linked with ${linkAccess} access. Re-link with Full access in T3 Code, or open this thread there.`;
+      } else if (/escalation|above this caller/i.test(e.message) || e.toolCode === 'runtime_mode_escalation_denied') {
+        e.message = 'T3 refused: the pet’s sign-in has a lower access level than this thread. Turn thread actions off and on again in Settings.';
+      }
       throw e;
     }
     if (action === 'mark_unread') this.dismissed.delete(key);
@@ -809,4 +949,10 @@ class TaskSource {
   }
 }
 
-module.exports = { TaskSource, deriveState };
+module.exports = {
+  TaskSource,
+  deriveState,
+  accessRank,
+  isLinkAccessLimited,
+  parseEnvLinkAccessError,
+};

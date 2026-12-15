@@ -52,6 +52,8 @@ html, body {
 #stage { position: absolute; inset: 0; }
 #bubble {
   position: absolute; left: 0; bottom: 0; width: 286px; box-sizing: border-box;
+  display: flex; flex-direction: column;
+  isolation: isolate;
   background: var(--bubble-bg); color: var(--bubble-fg);
   border: 1px solid var(--bubble-border); border-radius: 14px;
   padding: 0; cursor: pointer; overflow: visible;
@@ -60,13 +62,18 @@ html, body {
   transform-origin: var(--tail-x, 80%) 100%;
 }
 #bubble-clip {
+  position: relative; z-index: 1;
+  display: flex; flex-direction: column;
+  flex: 0 1 auto; min-height: 0;
+  max-height: var(--bubble-clip-max-h, 400px);
   padding: 8px 9px 8px;
   border-radius: 13px;
+  background: var(--bubble-bg);
   box-sizing: border-box;
+  overflow: hidden;
 }
 #bubble.pinned #bubble-clip { padding: 7px 8px 7px; }
 #bubble.animating #bubble-clip {
-  overflow: hidden;
   transition: height 230ms cubic-bezier(0.22, 1, 0.36, 1);
   will-change: height;
 }
@@ -81,7 +88,7 @@ html, body {
 }
 #bubble.below { transform-origin: var(--tail-x, 80%) 0%; }
 #bubble::after {
-  content: ""; position: absolute; left: calc(var(--tail-x, 220px) - 6px); bottom: -7px;
+  content: ""; position: absolute; z-index: 0; left: calc(var(--tail-x, 220px) - 6px); bottom: -7px;
   width: 12px; height: 12px; background: var(--bubble-bg-solid);
   border-right: 1px solid var(--bubble-border); border-bottom: 1px solid var(--bubble-border);
   transform: rotate(45deg); border-bottom-right-radius: 3px;
@@ -91,6 +98,7 @@ html, body {
 #bubble.below.hidden { transform: translateY(-8px) scale(.96); }
 
 #bubble .head {
+  flex: 0 0 auto;
   display: flex; align-items: center; gap: 7px; font-weight: 650; font-size: 11.5px;
   letter-spacing: -0.005em; color: var(--bubble-fg);
   padding: 1px 4px 6px; margin-bottom: 4px;
@@ -124,8 +132,10 @@ html, body {
 #bubble .mood.review { background: var(--done); box-shadow: 0 0 0 3px var(--done-soft); }
 @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }
 
-/* Scrollable body when expanded on hover */
+/* Scrollable body inside the bubble */
 #bubble .rows-scroll {
+  flex: 1 100 auto;
+  min-height: 0;
   overflow-y: auto;
   max-height: var(--rows-max-h, 280px);
   scrollbar-width: thin;
@@ -222,6 +232,7 @@ html, body {
 }
 
 #bubble .more {
+  flex: 0 0 auto;
   color: var(--bubble-muted); padding: 5px 5px 0; margin-top: 4px;
   border-top: 1px solid var(--bubble-divider); font-size: 11px;
   transition: color .12s ease;
@@ -271,9 +282,55 @@ html, body {
 #bubble .qa button:disabled { opacity: .5; }
 #bubble .qa svg { width: 14px; height: 14px; }
 #bubble .row.gone { opacity: .35; transition: opacity .2s; pointer-events: none; }
-#bubble .note { margin: 5px 5px 1px; font-size: 11px; color: var(--bubble-muted); }
+#bubble .note {
+  flex: 0 1 auto;
+  min-height: 0;
+  margin: 5px 4px 1px;
+  padding-top: 5px;
+  border-top: 1px solid var(--bubble-divider);
+  font-size: 11px;
+  line-height: 1.38;
+  color: var(--bubble-muted);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  max-height: 116px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+}
+#bubble .note:hover {
+  scrollbar-color: color-mix(in srgb, var(--bubble-fg) 24%, transparent) transparent;
+}
+#bubble .note::-webkit-scrollbar { width: 4px; background: transparent; }
+#bubble .note::-webkit-scrollbar-track { background: transparent; }
+#bubble .note::-webkit-scrollbar-thumb { background: transparent; border-radius: 999px; }
+#bubble .note:hover::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--bubble-fg) 24%, transparent); }
 #bubble .note.ok { color: var(--done); }
 #bubble .note.error { color: var(--fail); }
+#bubble .note-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 5px;
+}
+#bubble .note-btn {
+  border: 1px solid var(--bubble-border);
+  background: var(--hover);
+  color: var(--bubble-fg);
+  border-radius: 999px;
+  padding: 2px 8px;
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  cursor: pointer;
+  transition: background-color .12s ease, border-color .12s ease;
+}
+#bubble .note-btn:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+#bubble .note-btn:disabled { opacity: .5; cursor: default; }
 
 /* ============================================================================
    Morphing minimal capsule beneath the pet:
@@ -448,7 +505,9 @@ html, body {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
   padding: 5px 8px; border-radius: 9px;
   background: var(--need-soft); color: var(--bubble-fg);
-  font-size: 11px;
+  font-size: 11px; line-height: 1.35;
+  overflow-wrap: anywhere; word-break: break-word;
+  max-height: 88px; overflow-y: auto;
 }
 #dock .dock-banner.error { background: var(--fail-soft); color: var(--fail); }
 #dock .dock-banner button {

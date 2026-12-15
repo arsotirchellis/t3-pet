@@ -157,11 +157,12 @@ function taskParts(t, multiEnv) {
   // Only offer what T3 accepts for this state: a running thread has no finished run to settle or mark unread.
   const finished = ['done', 'stopped', 'failed', 'limited', 'needs-reply', 'idle'].includes(st);
   const canMute = !!(t.muted || t.scheduleKey || t.projectKey);
+  const linkNote = t.linkAccessLimited ? ` (needs Full access link to ${t.envLabel || 'this machine'})` : '';
   const acts = [
     ['open', 'external', 'Open in T3'],
-    ['settle', 'check', finished ? 'Settle (mark as handled)' : 'Settle when this turn ends'],
-    ...(finished ? [['mark_unread', 'unread', 'Mark unread']] : []),
-    ['snooze', 'snooze', 'Snooze for 1 hour'],
+    ['settle', 'check', (finished ? 'Settle (mark as handled)' : 'Settle when this turn ends') + linkNote],
+    ...(finished ? [['mark_unread', 'unread', 'Mark unread' + linkNote]] : []),
+    ['snooze', 'snooze', 'Snooze for 1 hour' + linkNote],
     ...(st !== 'idle' && !t.muted ? [['dismiss', 'eyeOff', 'Hide from the pet until it changes']] : []),
     ...(canMute ? [
       t.muted
@@ -323,17 +324,47 @@ $('#chips').addEventListener('click', e => {
 
 // In-panel messages. Never use alert(): a native dialog takes focus and the popover hides itself.
 let toastTimer = null;
-function say(text, kind = 'info') {
+function hideToast() {
+  clearTimeout(toastTimer);
+  toastTimer = null;
+  const el = document.getElementById('toast');
+  if (el) el.classList.remove('show', 'interactive');
+}
+function say(text, kind = 'info', opts = {}) {
   let el = document.getElementById('toast');
   if (!el) {
     el = document.createElement('div');
     el.id = 'toast';
     document.querySelector('.shell').appendChild(el);
   }
-  el.textContent = text;
-  el.className = `toast ${kind} show`;
+  const actions = Array.isArray(opts && opts.actions) ? opts.actions : [];
+  el.textContent = '';
+  const msgEl = document.createElement('div');
+  msgEl.textContent = text;
+  el.appendChild(msgEl);
+  if (actions.length) {
+    const bar = document.createElement('div');
+    bar.className = 'toast-actions';
+    for (const a of actions) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'toast-btn';
+      btn.textContent = a.label;
+      btn.addEventListener('click', e => {
+        e.stopPropagation();
+        hideToast();
+        if (typeof a.onClick === 'function') a.onClick();
+      });
+      bar.appendChild(btn);
+    }
+    el.appendChild(bar);
+  }
+  el.className = `toast ${kind}${actions.length ? ' interactive' : ''} show`;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.remove('show'), kind === 'error' ? 6000 : 2500);
+  const ms = Number.isFinite(opts && opts.durationMs)
+    ? opts.durationMs
+    : (actions.length ? 11000 : (kind === 'error' ? 7500 : 2500));
+  toastTimer = setTimeout(hideToast, ms);
 }
 window.say = say;
 
@@ -399,6 +430,16 @@ async function doAction(key, act, cardEl) {
     actionsHint = true;
     render();
     return;
+  }
+  if (!r.ok && r.linkAccessLimited) {
+    return say(r.error, 'error', {
+      durationMs: 11000,
+      actions: [
+        { label: 'Open in T3', onClick: () => window.pet.openThread(key) },
+        ...(act !== 'dismiss' ? [{ label: 'Hide here', onClick: () => doAction(key, 'dismiss', cardEl) }] : []),
+        { label: 'Dismiss' },
+      ],
+    });
   }
   if (!r.ok) return say(r.error, 'error');
   say(DONE_TEXT[act] || 'Done', 'ok');
@@ -583,15 +624,27 @@ async function loadSettings() {
   renderConnection();
   renderMuted(true);
 }
+function formatAccessTag(access) {
+  if (!access) return '';
+  if (access === 'full-access') return 'full access';
+  return `${access} access`;
+}
 function renderConnection() {
   const snap = last && last.snapshot;
   const envs = (snap && snap.environments) || [];
+  const limitedLinks = envs.filter(e => !e.isLocal && e.status === 'reachable' && e.access && e.access !== 'full-access');
   const rows = !snap ? '<div>Connecting to T3…</div>'
     : envs.map(e => {
       const off = e.status !== 'reachable';
       const why = off ? ` <span class="why">${esc(e.error || e.status || 'not reachable')}</span>` : '';
-      return `<div class="connrow"><span class="d ${off ? 'off' : ''}"></span><span>${esc(e.isLocal ? `${e.label} (this computer)` : `${e.label} (linked)`)}${why}</span></div>`;
+      const accessTag = !e.isLocal && e.access
+        ? `<span class="access-tag${!off && e.access !== 'full-access' ? ' limited' : ''}">${esc(formatAccessTag(e.access))}</span>`
+        : '';
+      return `<div class="connrow"><span class="d ${off ? 'off' : ''}"></span><span>${esc(e.isLocal ? `${e.label} (this computer)` : `${e.label} (linked)`)}${accessTag}${why}</span></div>`;
     }).join('');
+  const limitedHint = limitedLinks.length
+    ? `<div class="conn-hint">To settle or organize full-access threads on ${esc(limitedLinks.map(e => e.label).join(', '))}, re-link with <b>Full access</b> in T3 Code → Settings → Connections.</div>`
+    : '';
   const how = !snap ? '' : snap.source === 'database'
     ? (snap.problem ? esc(snap.problem.text) : !snap.ok ? esc(snap.error || "T3 Pet can't read T3.") : "Reading this computer's T3 database (linked machines are not visible in this mode).")
     : 'Reading T3 through its tools with a read-only sign-in named “T3 Pet (read-only)”.';
@@ -599,11 +652,11 @@ function renderConnection() {
     ? '<button class="btn primary small" data-setup="getT3">Get T3 Code</button>'
     : '<button class="btn ghost small" data-setup="openT3">Open T3 Code</button>';
   const conn = $('#connInfo');
-  const html = `${rows}<div class="small" style="margin-top:6px">${how}</div>
+  const html = `${rows}${limitedHint}<div class="small" style="margin-top:6px">${how}</div>
     <div class="row-end" style="justify-content:flex-start">${getOrOpen}<button class="btn ghost small" data-setup="retry">Check again</button></div>
     <details class="howto"><summary>Add another machine</summary><ol>
       <li>On each machine, open T3 Code → Settings → Labs and turn on <b>Linked environments</b>.</li>
-      <li>On this computer, open T3 Code → Settings → Connections and link the other machine.</li>
+      <li>On this computer, open T3 Code → Settings → Connections and link the other machine (choose <b>Full access</b> if you want T3 Pet to settle or organize full-access threads there).</li>
       <li>That's all. T3 Pet shows the new machine here within about a minute, or at once when you click Check again. It needs no set-up of its own.</li>
     </ol></details>`;
   if (conn._h === html) return; // unchanged: keep the open "Add another machine" box and button states

@@ -80,7 +80,7 @@ There is nothing to set up in T3 Pet itself:
    by itself (read-only, see below).
 2. To see threads from another computer too, link the machines in T3 Code, not in the pet:
    - On each machine: T3 Code → Settings → Labs → turn on **Linked environments**.
-   - On this computer: T3 Code → Settings → Connections → link the other machine.
+   - On this computer: T3 Code → Settings → Connections → link the other machine (choose **Full access** if you want T3 Pet to settle or organize full-access threads on that machine).
    - T3 Pet shows the new machine within about a minute, or at once when you click **Check again**.
 
 If something is missing, the pet says what and offers the fix: **Open T3 Code** (or **Get T3 Code** when
@@ -133,7 +133,7 @@ asked to confirm in an OS confirmation dialog first). T3 Pet then:
 2. mints a one-time approval code for **T3 Pet (actions)** and signs in through T3's MCP OAuth flow,
 3. revokes the setup session at once.
 
-The sign-in lasts 30 days and appears in T3 → Settings → Sharing & access. A full-access token can also
+The sign-in lasts 30 days and appears in T3 → Settings → Sharing & access. For threads on a linked machine, T3 also enforces that machine's environment link access level, so organizing `full-access` remote threads requires linking that machine with **Full access** in T3 Code (otherwise T3 Pet offers one-click **Open in T3** or local **Hide here**). A full-access token can also
 start threads and run commands, so it never leaves the app's main process, is stored encrypted, and the
 pet only exposes `t3_thread_launch` (starting a new thread from the pet composer) and the fixed
 `t3_thread_organize` actions (`settle`, `unsettle`, `mark unread`, `snooze`, `pin`/`unpin`), plus local

@@ -234,11 +234,14 @@ function esc(s) {
   return String(s || '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 }
 
-function fullRowHtml(key, state, title, detail, label, machine, extraClass = '') {
+function fullRowHtml(key, state, title, detail, label, machine, extraClass = '', opts = {}) {
   const st = BM.safeState(state);
   const icons = window.ICONS || {};
+  const settleTitle = opts && opts.linkAccessLimited
+    ? `Settle (needs Full access link to ${opts.envLabel || machine || 'this machine'})`
+    : 'Settle';
   const quick = QUICK.has(st)
-    ? `<div class="qa"><button data-act="settle" title="Settle">${icons.check || '✓'}</button><button data-act="dismiss" title="Hide until it changes">${icons.eyeOff || '×'}</button></div>`
+    ? `<div class="qa"><button data-act="settle" title="${esc(settleTitle)}">${icons.check || '✓'}</button><button data-act="dismiss" title="Hide until it changes">${icons.eyeOff || '×'}</button></div>`
     : '';
   return `<div class="row ${st}${extraClass ? ' ' + extraClass : ''}" data-thread="${esc(key)}"><span class="dot"></span><div class="txt">
       <span class="t">${esc(title)}</span>
@@ -255,7 +258,10 @@ function compactRowHtml(key, state, title, machine, extraClass = '') {
 
 function renderNoteHtml() {
   if (!activeNote) return '';
-  return `<div class="note ${esc(activeNote.kind || '')}">${esc(activeNote.text)}</div>`;
+  const actions = Array.isArray(activeNote.actions) && activeNote.actions.length
+    ? `<div class="note-actions">${activeNote.actions.map(a => `<button type="button" class="note-btn" data-note-act="${esc(a.act)}"${a.threadKey ? ` data-thread="${esc(a.threadKey)}"` : ''}>${esc(a.label)}</button>`).join('')}</div>`
+    : '';
+  return `<div class="note ${esc(activeNote.kind || '')}"><div class="note-text">${esc(activeNote.text)}</div>${actions}</div>`;
 }
 
 function renderBubbleHtml(view) {
@@ -267,12 +273,12 @@ function renderBubbleHtml(view) {
   }
   if (view.mode === 'problem') {
     const pr = snapshot && snapshot.problem;
-    return `<div class="head"><span class="head-title">${esc(view.header)}</span></div><div class="d solo">${esc(pr ? pr.text : (snapshot && snapshot.error) || '')}</div><div class="more">${esc(view.footer)}</div>`;
+    return `<div class="head"><span class="head-title">${esc(view.header)}</span></div><div class="rows-scroll"><div class="d solo">${esc(pr ? pr.text : (snapshot && snapshot.error) || '')}</div></div><div class="more">${esc(view.footer)}</div>`;
   }
   if (view.mode === 'toast' && view.toastEvent) {
     const e = view.toastEvent;
     const more = view.footer ? `<div class="more">${esc(view.footer)}</div>` : '';
-    return `<div class="head"><span class="mood ${esc(view.moodAnim)}"></span><span class="head-title">${esc(view.header)}</span></div>${fullRowHtml(e.key, e.kind, e.title, e.detail, 'Click to open', e.envLabel, 'toast-row')}${more}${renderNoteHtml()}`;
+    return `<div class="head"><span class="mood ${esc(view.moodAnim)}"></span><span class="head-title">${esc(view.header)}</span></div><div class="rows-scroll">${fullRowHtml(e.key, e.kind, e.title, e.detail, 'Click to open', e.envLabel, 'toast-row')}</div>${more}${renderNoteHtml()}`;
   }
   if (view.mode === 'pinned') {
     const toastBanner = view.toastEvent
@@ -282,23 +288,23 @@ function renderBubbleHtml(view) {
       .map(t => compactRowHtml(t.key || t.id, t.state, t.title, machineOf(t)))
       .join('');
     const more = view.footer ? `<div class="more">${esc(view.footer)}</div>` : '';
-    return `<div class="head"><span class="mood ${esc(view.moodAnim)}"></span><span class="head-title">${esc(view.header)}</span></div>${toastBanner}${rows}${more}${renderNoteHtml()}`;
+    return `<div class="head"><span class="mood ${esc(view.moodAnim)}"></span><span class="head-title">${esc(view.header)}</span></div><div class="rows-scroll">${toastBanner}${rows}</div>${more}${renderNoteHtml()}`;
   }
   if (view.mode === 'hover') {
     if (!view.pinnedRows.length && !view.doneRows.length) {
-      return `<div class="head"><span class="mood idle"></span><span class="head-title">All caught up</span></div><div class="d solo">Nothing is running or waiting for you. Click me for the task list.</div>${renderNoteHtml()}`;
+      return `<div class="head"><span class="mood idle"></span><span class="head-title">All caught up</span></div><div class="rows-scroll"><div class="d solo">Nothing is running or waiting for you. Click me for the task list.</div></div>${renderNoteHtml()}`;
     }
     let sections = '';
     if (view.pinnedRows.length) {
       const liveRows = view.pinnedRows
-        .map(t => fullRowHtml(t.key || t.id, t.state, t.title, t.detail, LABEL[BM.safeState(t.state)], machineOf(t)))
+        .map(t => fullRowHtml(t.key || t.id, t.state, t.title, t.detail, LABEL[BM.safeState(t.state)], machineOf(t), '', { linkAccessLimited: !!t.linkAccessLimited, envLabel: t.envLabel }))
         .join('');
       sections += liveRows;
     }
     if (view.doneRows.length) {
       const totalDone = view.doneRows.length + view.hiddenDone;
       const doneRows = view.doneRows
-        .map(t => fullRowHtml(t.key || t.id, t.state, t.title, t.detail, LABEL[BM.safeState(t.state)], machineOf(t)))
+        .map(t => fullRowHtml(t.key || t.id, t.state, t.title, t.detail, LABEL[BM.safeState(t.state)], machineOf(t), '', { linkAccessLimited: !!t.linkAccessLimited, envLabel: t.envLabel }))
         .join('');
       const head = view.pinnedRows.length
         ? `<div class="sec-head"><span>Finished</span><span class="cnt">${totalDone}</span></div>`
@@ -426,6 +432,10 @@ function syncBubble() {
     bubbleHtml = html;
   }
   lastBubbleMode = view.mode;
+  if (!wasHidden && changed) {
+    bubble.classList.remove('animating');
+    bubbleClip.style.height = '';
+  }
   positionBubble();
   bubble.classList.remove('hidden');
   if (!wasHidden && changed) {
@@ -1401,8 +1411,10 @@ function positionBubble() {
   const prelimBh = bubble.offsetHeight || 120;
   const below = spaceAbove < Math.min(prelimBh, 130) && spaceBelow > spaceAbove;
   const availH = below ? spaceBelow : spaceAbove;
-  bubble.style.setProperty('--rows-max-h', `${Math.max(76, Math.floor(availH - 84))}px`);
-  bubble.style.maxHeight = `${Math.max(110, Math.floor(availH))}px`;
+  const maxBubbleH = Math.max(110, Math.floor(availH));
+  bubble.style.maxHeight = `${maxBubbleH}px`;
+  bubble.style.setProperty('--bubble-clip-max-h', `${Math.max(108, maxBubbleH - 2)}px`);
+  bubble.style.setProperty('--rows-max-h', `${Math.max(60, maxBubbleH - 52)}px`);
   const left = Math.min(Math.max(cx - bw * 0.78, 4), W - bw - 4);
   const tail = Math.min(Math.max(cx - left, 22), bw - 22);
   bubble.style.left = `${Math.round(left)}px`;
@@ -1641,31 +1653,75 @@ sprite.addEventListener('pointerup', e => {
 });
 sprite.addEventListener('contextmenu', e => { e.preventDefault(); window.pet.menu(); });
 
+function clearNote() {
+  clearTimeout(noteTimer);
+  noteTimer = null;
+  if (!activeNote) return;
+  activeNote = null;
+  syncBubble();
+}
+
 /** A short line at the bottom of the bubble (no native dialogs). */
-function note(text, kind) {
-  activeNote = { text, kind: kind || '' };
+function note(text, kind, opts = {}) {
+  const actions = Array.isArray(opts.actions) ? opts.actions : [];
+  const durationMs = Number.isFinite(opts.durationMs)
+    ? opts.durationMs
+    : (actions.length ? 12000 : (kind === 'error' ? 8000 : 4500));
+  activeNote = { text, kind: kind || '', actions };
   clearTimeout(noteTimer);
   noteTimer = setTimeout(() => {
     activeNote = null;
     syncBubble();
-  }, 4500);
+  }, durationMs);
   syncBubble();
 }
 
 bubble.addEventListener('click', async e => {
+  const noteBtn = e.target.closest('[data-note-act]');
+  if (noteBtn) {
+    e.stopPropagation();
+    const act = noteBtn.dataset.noteAct;
+    const key = noteBtn.dataset.thread || '';
+    if (act === 'open' && key) {
+      clearNote();
+      window.pet.openThread(key);
+    } else if (act === 'dismiss' && key) {
+      noteBtn.disabled = true;
+      const r = await window.pet.threadAction(key, 'dismiss');
+      if (r && r.ok) note('Hidden until it changes', 'ok');
+      else note((r && r.error) || 'Could not hide thread.', 'error');
+    } else if (act === 'close') {
+      clearNote();
+    }
+    return;
+  }
+  if (e.target.closest('.note')) {
+    e.stopPropagation();
+    return;
+  }
   const btn = e.target.closest('[data-act]');
   const row = e.target.closest('[data-thread]');
   if (btn && row) {
     e.stopPropagation();
     btn.disabled = true;
-    const r = await window.pet.threadAction(row.dataset.thread, btn.dataset.act);
+    const key = row.dataset.thread;
+    const act = btn.dataset.act;
+    const r = await window.pet.threadAction(key, act);
     btn.disabled = false;
     if (r.ok) {
       row.classList.add('gone');
       const runningRow = /\b(running|stale|waiting)\b/.test(row.className);
-      note(btn.dataset.act === 'settle' ? (runningRow ? 'Will settle when this turn ends' : 'Settled') : 'Hidden until it changes', 'ok');
+      note(act === 'settle' ? (runningRow ? 'Will settle when this turn ends' : 'Settled') : 'Hidden until it changes', 'ok');
     } else if (r.needsActions) {
       note('Turn on thread actions in the panel’s Settings to settle from here.', 'error');
+    } else if (r.linkAccessLimited) {
+      note(r.error || 'Linked machine access is too low for this thread.', 'error', {
+        actions: [
+          { act: 'open', label: 'Open in T3', threadKey: key },
+          ...(act !== 'dismiss' ? [{ act: 'dismiss', label: 'Hide here', threadKey: key }] : []),
+          { act: 'close', label: 'Dismiss' },
+        ],
+      });
     } else {
       note(r.error || 'That did not work.', 'error');
     }

@@ -847,7 +847,16 @@ handleIpc('thread:action', 'either', async (_e, req) => {
     requestPoll();
     return { ok: true };
   } catch (e) {
-    return { ok: false, error: e.message, needsActions: e.code === 'actions_off' };
+    if (e && e.code === 'link_access_denied') requestPoll();
+    return {
+      ok: false,
+      error: e.message,
+      needsActions: e.code === 'actions_off',
+      linkAccessLimited: e.code === 'link_access_denied',
+      envLabel: e.envLabel || null,
+      linkAccess: e.linkAccess || null,
+      threadMode: e.threadMode || null,
+    };
   }
 });
 let lastLaunchAt = 0;
@@ -885,7 +894,15 @@ handleIpc('thread:launch', 'either', async (_e, req) => {
     }
     return res;
   } catch (e) {
-    return { ok: false, error: e.message, needsActions: e.code === 'actions_off' };
+    if (e && e.code === 'link_access_denied') requestPoll();
+    return {
+      ok: false,
+      error: e.message,
+      needsActions: e.code === 'actions_off',
+      linkAccessLimited: e.code === 'link_access_denied',
+      envLabel: e.envLabel || null,
+      linkAccess: e.linkAccess || null,
+    };
   }
 });
 handleIpc('actions:enable', 'either', async (event) => {

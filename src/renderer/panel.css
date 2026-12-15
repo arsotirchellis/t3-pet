@@ -256,20 +256,40 @@ pre#bLog { max-height: 200px; overflow: auto; font: 11px/1.4 var(--font-mono, ui
 .pet-card.new { border-style: dashed; color: var(--muted); justify-content: center; }
 .pet-card.new svg { width: 22px; height: 22px; color: var(--accent); }
 .connrow { display: flex; align-items: center; gap: 8px; margin: 4px 0; color: var(--fg2); }
-.connrow .d { width: 8px; height: 8px; border-radius: 50%; background: var(--done); }
+.connrow .d { width: 8px; height: 8px; border-radius: 50%; background: var(--done); flex: 0 0 8px; }
 .connrow .d.off { background: var(--fail); }
+.connrow .access-tag {
+  display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 999px;
+  font-size: 10.5px; font-weight: 600; background: var(--surface2); color: var(--muted);
+  vertical-align: middle;
+}
+.connrow .access-tag.limited { background: var(--need-soft); color: var(--need); }
+.conn-hint {
+  margin-top: 6px; padding: 7px 9px; border-radius: 10px; font-size: 11.5px; line-height: 1.4;
+  background: var(--need-soft); color: var(--fg2);
+}
 
 /* in-panel message (replaces native alerts, which would steal focus and hide the popover) */
 .toast {
   position: absolute; left: 14px; right: 14px; bottom: 74px; z-index: 5;
-  padding: 9px 12px; border-radius: 12px; font-size: 12.5px; font-weight: 550;
+  padding: 9px 12px; border-radius: 12px; font-size: 12.5px; font-weight: 550; line-height: 1.4;
   background: var(--surface3); color: var(--fg); border: 1px solid var(--border2);
   box-shadow: 0 8px 24px rgba(0, 0, 0, .3);
+  overflow-wrap: anywhere; word-break: break-word;
+  max-height: 180px; overflow-y: auto;
   opacity: 0; transform: translateY(8px); pointer-events: none; transition: opacity .18s, transform .18s;
 }
 .toast.show { opacity: 1; transform: none; }
+.toast.interactive.show { pointer-events: auto; }
 .toast.ok { border-color: color-mix(in srgb, var(--done) 50%, transparent); }
 .toast.error { border-color: color-mix(in srgb, var(--fail) 60%, transparent); background: color-mix(in srgb, var(--fail) 14%, var(--surface3)); }
+.toast-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.toast-btn {
+  border: 1px solid var(--border2); background: var(--surface2); color: var(--fg);
+  border-radius: 8px; padding: 4px 9px; font: inherit; font-size: 11.5px; font-weight: 600;
+  cursor: pointer; transition: background .12s, border-color .12s;
+}
+.toast-btn:hover { background: var(--surface); border-color: var(--accent); }
 
 /* set-up help: reasons and fix buttons for the connection */
 .notice .row-end { margin-top: 8px; justify-content: flex-start; }

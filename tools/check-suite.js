@@ -1608,6 +1608,142 @@ async function testTasks() {
     assert.strictEqual(projs[0].name, 'murmur');
   });
 
+  // 8g. Linked-environment access tracking, organize refusal diagnosis, and remote launch fallback
+  {
+    const { accessRank, isLinkAccessLimited, parseEnvLinkAccessError } = require('../src/tasks');
+    assert.ok(accessRank('read-only') < accessRank('approval-required'));
+    assert.ok(accessRank('approval-required') < accessRank('auto-accept-edits'));
+    assert.ok(accessRank('auto-accept-edits') < accessRank('auto'));
+    assert.ok(accessRank('auto') < accessRank('full-access'));
+    assert.strictEqual(accessRank('unknown'), -1);
+
+    assert.strictEqual(isLinkAccessLimited('auto', 'full-access'), true);
+    assert.strictEqual(isLinkAccessLimited('auto', 'auto'), false);
+    assert.strictEqual(isLinkAccessLimited('full-access', 'full-access'), false);
+    assert.strictEqual(isLinkAccessLimited('read-only', 'approval-required'), true);
+    assert.strictEqual(isLinkAccessLimited(null, 'full-access'), false);
+
+    const exactT3Error = 'Thread "70764c22-f815-4b9c-99b3-203a7ad2eb91" runs in full-access/default, above the environment link\'s approved auto access, not the caller\'s own mode. Link the environment again with full-access.';
+    const parsed = parseEnvLinkAccessError(exactT3Error, { envLabel: "Archontellis's Mac mini" });
+    assert.deepStrictEqual(parsed, {
+      envLabel: "Archontellis's Mac mini",
+      linkAccess: 'auto',
+      threadMode: 'full-access',
+    });
+    assert.strictEqual(parseEnvLinkAccessError("Thread runs in full-access/default, above this caller's auto/default limit"), null);
+
+    const launchCalls = [];
+    const client = {
+      serverRunning: () => true,
+      async call(tool, args) {
+        if (tool === 't3_environment_links') {
+          return {
+            environmentId: 'env-laptop',
+            links: [
+              { environmentId: 'env-mini', label: "Archontellis's Mac mini", status: 'reachable', access: 'auto', expiresAt: nowIso(60 * 24) },
+              { environmentId: 'env-ro', label: 'ReadOnly Box', status: 'reachable', access: 'read-only' },
+            ],
+          };
+        }
+        if (tool === 't3_thread_list') {
+          if (args.environmentId === 'env-mini') {
+            return {
+              threads: [
+                { threadId: '70764c22-f815-4b9c-99b3-203a7ad2eb91', title: 'Deploy issue', projectId: 'p1', status: 'completed', runtimeMode: 'full-access', latestRunId: 'r9', updatedAt: nowIso(-2) },
+                { threadId: 'rem-auto-1', title: 'Auto thread', projectId: 'p1', status: 'completed', runtimeMode: 'auto', latestRunId: 'r1', updatedAt: nowIso(-2) },
+              ],
+            };
+          }
+          if (args.environmentId === 'env-ro') return { threads: [] };
+          return {
+            threads: [
+              { threadId: 'loc-full-1', title: 'Local full thread', projectId: 'p0', status: 'completed', runtimeMode: 'full-access', latestRunId: 'r1', updatedAt: nowIso(-2) },
+            ],
+          };
+        }
+        if (tool === 't3_project_list') return { projects: [{ id: 'p1', title: 'Docs', updatedAt: nowIso(-1) }] };
+        if (tool === 'list_scheduled_tasks') return { tasks: [] };
+        if (tool === 't3_thread_read') return { thread: { pendingRequestCount: 0 }, items: [{ type: 'assistant_message', text: 'Done.' }], recentRuns: [{ completedAt: nowIso(-2) }] };
+        if (tool === 't3_thread_organize') {
+          if (args.environmentId === 'env-mini' && args.threadId === '70764c22-f815-4b9c-99b3-203a7ad2eb91') {
+            const err = new Error(exactT3Error);
+            err.code = 'tool';
+            err.toolCode = 'runtime_mode_escalation_denied';
+            throw err;
+          }
+          if (!args.environmentId && args.threadId === 'loc-full-1') {
+            const err = new Error("Thread runs in full-access/default, above this caller's auto/default limit");
+            err.code = 'tool';
+            err.toolCode = 'runtime_mode_escalation_denied';
+            throw err;
+          }
+          return { ok: true };
+        }
+        if (tool === 't3_thread_launch') {
+          launchCalls.push({ ...args });
+          if (args.environmentId === 'env-mini' && !args.runtimeMode) {
+            const err = new Error("Thread launch runs in full-access/default, above the environment link's approved auto access, not the caller's own mode.");
+            err.code = 'tool';
+            err.toolCode = 'runtime_mode_escalation_denied';
+            throw err;
+          }
+          return { threadId: 'thr-rem-auto', environmentId: args.environmentId || 'env-laptop', title: args.title };
+        }
+        throw new Error(`unexpected tool ${tool}`);
+      },
+    };
+
+    const ts = new TaskSource({ client, getSettings: () => ({ lookbackHours: 72, preciseLocalUnread: false }) });
+    const snap = await ts.snapshot();
+    const miniEnv = snap.environments.find(e => e.id === 'env-mini');
+    assert.strictEqual(miniEnv.access, 'auto', 'snapshot must publish linked environment access');
+    const remFull = snap.threads.find(t => t.key === 'env-mini/70764c22-f815-4b9c-99b3-203a7ad2eb91');
+    const remAuto = snap.threads.find(t => t.key === 'env-mini/rem-auto-1');
+    const locFull = snap.threads.find(t => t.key === 'env-laptop/loc-full-1');
+    assert.strictEqual(remFull.runtimeMode, 'full-access');
+    assert.strictEqual(remFull.envAccess, 'auto');
+    assert.strictEqual(remFull.linkAccessLimited, true, 'remote full-access thread on auto link must be flagged linkAccessLimited');
+    assert.strictEqual(remAuto.linkAccessLimited, false, 'remote auto thread on auto link is within approved access');
+    assert.strictEqual(locFull.linkAccessLimited, false, 'local full-access thread is never linkAccessLimited');
+
+    assert.ok(ts.envsAt > 0);
+    await assert.rejects(
+      () => ts.act('env-mini/70764c22-f815-4b9c-99b3-203a7ad2eb91', 'settle'),
+      e => e.code === 'link_access_denied'
+        && e.envLabel === "Archontellis's Mac mini"
+        && e.linkAccess === 'auto'
+        && e.threadMode === 'full-access'
+        && /Archontellis's Mac mini/.test(e.message)
+        && /Full access/i.test(e.message)
+        && !/70764c22/.test(e.message)
+        && !/Turn thread actions off/i.test(e.message)
+    );
+    assert.strictEqual(ts.envsAt, 0, 'link access denial must invalidate cached environments so next poll refreshes access');
+
+    // Local caller-mode escalation still maps to the Thread actions sign-in guidance
+    await assert.rejects(
+      () => ts.act('env-laptop/loc-full-1', 'settle'),
+      e => e.code !== 'link_access_denied' && /Turn thread actions off and on again/i.test(e.message)
+    );
+
+    // Remote launch on auto-linked machine retries automatically with runtimeMode: 'auto'
+    const launched = await ts.launchThread({ projectId: 'p1', envId: 'env-mini', prompt: 'Check remote status' });
+    assert.strictEqual(launched.ok, true);
+    assert.strictEqual(launched.threadId, 'thr-rem-auto');
+    assert.strictEqual(launchCalls.length, 2, 'launchThread must retry once with capped runtimeMode when link access ceiling rejects default');
+    assert.strictEqual(launchCalls[0].runtimeMode, undefined);
+    assert.strictEqual(launchCalls[1].runtimeMode, 'auto');
+    assert.notStrictEqual(launchCalls[0].clientRequestId, launchCalls[1].clientRequestId, 'retry with modified runtimeMode must use a fresh clientRequestId');
+
+    // Remote launch on read-only linked machine fails cleanly without calling t3_thread_launch
+    const beforeCalls = launchCalls.length;
+    await assert.rejects(
+      () => ts.launchThread({ projectId: 'p1', envId: 'env-ro', prompt: 'Should fail cleanly' }),
+      e => e.code === 'link_access_denied' && /ReadOnly Box/.test(e.message) && /read-only/i.test(e.message)
+    );
+    assert.strictEqual(launchCalls.length, beforeCalls, 'read-only link must fail before calling t3_thread_launch');
+  }
+
   console.log('tasks checks passed');
 }
 
