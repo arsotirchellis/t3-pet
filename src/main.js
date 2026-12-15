@@ -15,6 +15,7 @@ const { VoiceSessionManager } = require('./voice');
 const { IS_WIN, IS_MAC, defaultPython, defaultT3App, openT3App, setMacDevLoginItem } = require('./platform');
 const { normalizeSettings, sanitizeSettingPatch, parseThreadKey, isSafeId } = require('./settings-util');
 const { CHECK_INTERVAL_MS, RELEASES_URL, UpdateManager } = require('./updater');
+const { MacUpdater } = require('./mac-updater');
 
 const APP_ID = 'dev.t3pet.desktop';
 app.setName('T3 Pet');
@@ -1211,7 +1212,23 @@ app.whenReady().then(() => {
   });
   nativeTheme.on('updated', () => { if (themeWatcher) themeWatcher.refresh(); });
   fs.mkdirSync(RUNS_DIR, { recursive: true });
-  updateManager = new UpdateManager({
+  const signedUpdates = IS_MAC && app.isPackaged
+    && fs.existsSync(path.join(process.resourcesPath, 'signed-updates.json'));
+  updateManager = signedUpdates ? new MacUpdater({
+    app,
+    autoUpdater: require('electron').autoUpdater,
+    beforeInstall: async () => {
+      // Squirrel closes windows before before-quit. Finish temporary session cleanup first.
+      voice.dispose();
+      builder.cancel();
+      const cleanup = [t3.cleanup().catch(() => {})];
+      const sid = memorySecrets.read && memorySecrets.read.sessionId;
+      if (sid) cleanup.push(t3.revokeSession(sid).catch(() => {}));
+      await Promise.race([Promise.allSettled(cleanup), new Promise(resolve => setTimeout(resolve, 3000))]);
+      quittingCleanupDone = true;
+      app.isQuitting = true;
+    },
+  }) : new UpdateManager({
     app,
     shell,
     platform: process.platform,

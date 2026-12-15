@@ -45,6 +45,31 @@ with the release before opening it. On macOS, quit T3 Pet, replace it in Applica
 from the disk image, and reopen it. On Windows, follow the installer prompts. When running from source, the button opens the release page
 instead of replacing the installed app.
 
+### Signed macOS updates (maintainer setup)
+
+Developer ID releases support downloading an update in the background and **Restart to update**.
+The first Developer ID signed version must be installed manually. Subsequent releases must use
+the same Apple signing team and app identifier.
+
+In GitHub Actions, configure these repository secrets:
+
+- `MAC_CSC_LINK` — base64-encoded Developer ID Application certificate exported as a password-protected P12.
+- `MAC_CSC_KEY_PASSWORD` — the P12 password.
+- `APPLE_ID` and `APPLE_APP_SPECIFIC_PASSWORD` — the notarization account credentials.
+
+Configure repository variables `MAC_CSC_NAME` (the full Developer ID Application identity),
+`APPLE_TEAM_ID`, and `MAC_SIGNED_UPDATES=true`. These settings belong to the maintainer.
+The release workflow then builds signed, hardened, notarized DMGs and ZIPs plus
+`releases-arm64.json` and `releases-x64.json`. All files must be uploaded to the same GitHub release.
+Signing or notarization failures stop the signed build.
+
+For a local signed build with those environment variables, run
+`node tools/build-mac.js --signed`. For an end-to-end test, install the older of two signed
+versions in Applications, publish the newer version and its feeds, then choose
+**Check for updates** and **Restart to update**. Confirm that the app reopens with the newer
+version and retained settings. Repeat for arm64 and x64. Unit tests cover the native updater
+events and restart cleanup. The replacement and macOS trust checks require the signed builds.
+
 ### From source
 
 Needs [Node.js](https://nodejs.org) 22.12 or newer.

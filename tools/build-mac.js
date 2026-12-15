@@ -82,6 +82,32 @@ function main() {
     throw new Error('tools/build-mac.js can only run on macOS.');
   }
   const argv = process.argv.slice(2);
+  if (argv.includes('--signed')) {
+    for (const name of ['CSC_LINK', 'CSC_KEY_PASSWORD', 'CSC_NAME', 'APPLE_ID', 'APPLE_APP_SPECIFIC_PASSWORD', 'APPLE_TEAM_ID']) {
+      if (!process.env[name]) throw new Error(`Signed releases require ${name}.`);
+    }
+    fs.mkdirSync(DIST, { recursive: true });
+    const marker = path.join(DIST, 'signed-updates.json');
+    fs.writeFileSync(marker, JSON.stringify({ enabled: true }));
+    const config = path.join(DIST, 'signed-build.json');
+    fs.writeFileSync(config, JSON.stringify({
+      extends: null,
+      ...require('../package.json').build,
+      forceCodeSigning: true,
+      extraResources: [{ from: marker, to: 'signed-updates.json' }],
+      mac: {
+        ...require('../package.json').build.mac,
+        identity: process.env.CSC_NAME,
+        hardenedRuntime: true,
+        notarize: true,
+        target: [{ target: 'dmg', arch: ['arm64', 'x64'] }, { target: 'zip', arch: ['arm64', 'x64'] }],
+        artifactName: 'T3-Pet-${version}-${arch}.${ext}',
+      },
+    }));
+    run(BUILDER, ['--mac', '--publish', 'never', '--config', config], { CSC_IDENTITY_AUTO_DISCOVERY: 'true' });
+    run(process.execPath, ['tools/update-manifests.js']);
+    return;
+  }
   const dirOnly = argv.includes('--dir');
   const requested = [];
   if (argv.includes('--arm64')) requested.push('arm64');
