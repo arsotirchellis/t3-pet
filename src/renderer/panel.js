@@ -108,6 +108,7 @@ function showTab(name) {
   if (name === 'pets') loadPets();
   if (name === 'settings') loadSettings();
   $('#views').scrollTop = 0;
+  $('#updateBanner').hidden = name === 'settings' || $('#updateBanner').dataset.visible !== 'true';
 }
 for (const b of document.querySelectorAll('.tabs button')) b.addEventListener('click', () => showTab(b.dataset.tab));
 window.pet.onTab(showTab);
@@ -367,6 +368,124 @@ function say(text, kind = 'info', opts = {}) {
   toastTimer = setTimeout(hideToast, ms);
 }
 window.say = say;
+
+// ---------- app updates ----------
+let updateState = null;
+let manualUpdateCheck = false;
+function renderUpdate(state) {
+  if (!state || typeof state !== 'object') return;
+  updateState = state;
+  if (manualUpdateCheck && !['checking', 'idle'].includes(state.status)) {
+    manualUpdateCheck = false;
+    if (state.status === 'up-to-date') say('T3 Pet is up to date.', 'ok');
+    else if (state.error) say(state.error, 'error');
+  }
+  const status = state.status || 'idle';
+  const version = state.latestVersion ? `v${state.latestVersion}` : '';
+  const current = state.currentVersion ? `v${state.currentVersion}` : '';
+  const busy = ['checking', 'downloading', 'installing'].includes(status);
+  const showBanner = !!state.available && status !== 'checking';
+  const banner = $('#updateBanner');
+  banner.dataset.visible = String(showBanner);
+  banner.hidden = !showBanner || !document.querySelector('[data-view="settings"]').hidden;
+  banner.dataset.state = status;
+
+  let title = '';
+  let message = '';
+  if (status === 'available' || status === 'check-error') {
+    title = `T3 Pet ${version} is available`;
+    message = state.canInstall
+      ? (state.platform === 'darwin' ? 'Open the disk image, then quit T3 Pet and replace it in Applications.' : 'Download and open the installer to update T3 Pet.')
+      : 'A newer release is available. Open the release page to get the installer.';
+  } else if (status === 'ready') {
+    title = `T3 Pet ${version} is ready`;
+    message = state.error || 'Restart T3 Pet to install the update.';
+  } else if (status === 'installing') {
+    title = 'Restarting T3 Pet…';
+    message = 'Installing the downloaded update.';
+  } else if (status === 'downloading') {
+    title = `Downloading T3 Pet${version ? ` ${version}` : ' update'}…`;
+    message = Number.isFinite(state.progress) ? `${state.progress}% complete` : 'Downloading the update…';
+  } else if (status === 'opened') {
+    title = `T3 Pet ${version} installer opened`;
+    message = state.message || 'Follow the installer steps to update T3 Pet.';
+  } else if (status === 'opened-release') {
+    title = `T3 Pet ${version} release opened`;
+    message = 'Download the installer from the release page.';
+  } else if (status === 'error' && state.available) {
+    title = version ? `Update to ${version} did not finish` : 'Update did not finish';
+    message = state.error || 'Try the update again.';
+  }
+  $('#updateTitle').textContent = title;
+  $('#updateMessage').textContent = message;
+
+  const actionVisible = showBanner && !!state.available;
+  let actionLabel = 'Update';
+  if (status === 'ready') actionLabel = 'Restart to update';
+  else if (status === 'installing') actionLabel = 'Restarting…';
+  else if (status === 'downloading') actionLabel = Number.isFinite(state.progress) ? `Downloading ${state.progress}%` : 'Downloading…';
+  else if (status === 'opened' && state.canInstall) actionLabel = 'Open installer';
+  else if (status === 'opened-release') actionLabel = 'View release';
+  else if (status === 'error' && state.canInstall) actionLabel = 'Try again';
+  else if (!state.canInstall) actionLabel = 'View release';
+  for (const button of [$('#updateAction'), $('#updateSettingsAction')]) {
+    button.hidden = !actionVisible;
+    button.textContent = actionLabel;
+    button.disabled = busy;
+  }
+
+  const checkButton = $('#checkUpdates');
+  checkButton.disabled = busy;
+  checkButton.textContent = status === 'checking' ? 'Checking…' : (status === 'check-error' ? 'Try again' : 'Check for updates');
+  const settings = $('#updateSettingsStatus');
+  if (status === 'checking') settings.textContent = `Checking for a newer version of T3 Pet${current ? ` (you have ${current})` : ''}…`;
+  else if (status === 'available') settings.textContent = `${version} is available${current ? ` (you have ${current})` : ''}.`;
+  else if (status === 'ready') settings.textContent = state.error || `${version} is ready to install. Restart T3 Pet to finish.`;
+  else if (status === 'installing') settings.textContent = 'Restarting T3 Pet to install the update…';
+  else if (status === 'downloading') settings.textContent = `Downloading ${version || 'the update'}${Number.isFinite(state.progress) ? ` · ${state.progress}%` : ''}…`;
+  else if (status === 'opened') settings.textContent = state.message || `The ${version} installer is open.`;
+  else if (status === 'opened-release') settings.textContent = `The ${version} release page is open.`;
+  else if (status === 'check-error') settings.textContent = `Could not check for updates. ${state.error || 'Try again.'}`;
+  else if (status === 'error') settings.textContent = state.error || 'Could not open the update. Try again.';
+  else if (status === 'up-to-date') settings.textContent = `T3 Pet is up to date${current ? ` (${current})` : ''}.`;
+  else settings.textContent = `T3 Pet${current ? ` ${current}` : ''}. Checks for new releases automatically.`;
+}
+
+async function checkForUpdates() {
+  const button = $('#checkUpdates');
+  button.disabled = true;
+  button.textContent = 'Checking…';
+  try {
+    manualUpdateCheck = true;
+    const state = await window.pet.checkUpdates();
+    renderUpdate(state);
+  } catch (error) {
+    manualUpdateCheck = false;
+    say(error && error.message ? error.message : 'Could not check for updates.', 'error');
+  } finally {
+    renderUpdate(updateState);
+  }
+}
+
+async function openUpdate() {
+  if (!updateState || !updateState.available) return;
+  try {
+    const state = await (updateState.automatic && updateState.status === 'error' ? window.pet.checkUpdates() : window.pet.openUpdate());
+    renderUpdate(state);
+    if (state && state.status === 'opened') say('Installer opened. Follow its prompts to update T3 Pet.', 'ok');
+    else if (state && state.status === 'opened-release') say('T3 Pet release page opened.', 'ok');
+    else if (state && state.error) say(state.error || 'Could not open the update.', 'error');
+  } catch (error) {
+    say(error && error.message ? error.message : 'Could not open the update.', 'error');
+  }
+}
+
+$('#checkUpdates').addEventListener('click', checkForUpdates);
+$('#updateAction').addEventListener('click', openUpdate);
+$('#updateSettingsAction').addEventListener('click', openUpdate);
+$('#viewUpdateRelease').addEventListener('click', () => window.pet.openUpdateRelease().catch(error => say(error.message, 'error')));
+window.pet.onUpdateState(renderUpdate);
+window.pet.updateState().then(renderUpdate).catch(() => {});
 
 const DONE_TEXT = { settle: 'Settled', mark_unread: 'Marked unread', snooze: 'Snoozed for 1 hour', dismiss: 'Hidden until it changes' };
 // ---------- muting (Settings > Muted projects and schedules, and the bell button on a task) ----------

@@ -80,17 +80,31 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Build and ad-hoc sign macOS DMGs
-        env:
-          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      - name: Build ad-hoc macOS releases
+        if: vars.MAC_SIGNED_UPDATES != 'true'
         run: npm run dist:mac
+
+      - name: Build signed macOS releases
+        if: vars.MAC_SIGNED_UPDATES == 'true'
+        env:
+          CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
+          CSC_NAME: ${{ vars.MAC_CSC_NAME }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+        run: node tools/build-mac.js --signed
 
       - name: Verify macOS artifacts
         shell: bash
         env:
           VER: ${{ needs.check.outputs.version }}
+          SIGNED_UPDATES: ${{ vars.MAC_SIGNED_UPDATES }}
         run: |
           ls -lh "dist/T3-Pet-${VER}-arm64.dmg" "dist/T3-Pet-${VER}-x64.dmg"
+          if [ "$SIGNED_UPDATES" = "true" ]; then
+            ls -lh "dist/T3-Pet-${VER}-arm64.zip" "dist/T3-Pet-${VER}-x64.zip" dist/releases-arm64.json dist/releases-x64.json
+          fi
 
       - name: Upload macOS installers
         uses: actions/upload-artifact@v4
@@ -99,6 +113,8 @@ jobs:
           path: |
             dist/T3-Pet-*-arm64.dmg
             dist/T3-Pet-*-x64.dmg
+            dist/T3-Pet-*.zip
+            dist/releases-*.json
           if-no-files-found: error
 
   build-win:
@@ -200,7 +216,11 @@ jobs:
             echo "Requires [T3 Code](https://github.com/pingdotgg/t3code) installed and opened once."
             echo ""
             echo "- **Windows:** download \`${WIN_EXE}\` and run it (per-user, no admin rights). The installer is not code-signed yet, so SmartScreen may say *Windows protected your PC*: choose **More info → Run anyway**."
+            if [ -f release-assets/releases-arm64.json ]; then
+              echo "- **macOS:** open the DMG and drag **T3 Pet** to Applications for the first install. Subsequent signed releases download inside T3 Pet. Choose **Restart to update** to install and reopen."
+            else
             echo "- **macOS:** download \`${ARM_DMG}\` (Apple silicon) or \`${X64_DMG}\` (Intel), open it and drag **T3 Pet** to Applications. The app is ad-hoc signed but not notarized, so on first launch open **System Settings → Privacy & Security → Open Anyway** (on macOS before Sequoia 15, **right-click → Open** also works). After updating from a previous build, macOS may ask once for access to *T3 Pet Safe Storage*: enter your login password and choose **Always Allow**."
+            fi
             echo ""
             echo "Full details are in the [README](https://github.com/${REPO}#readme)."
             echo ""
@@ -226,6 +246,9 @@ jobs:
             "release-assets/T3-Pet-${VER}-x64.dmg"
             "release-assets/T3-Pet-Setup-${VER}.exe"
           )
+          for f in release-assets/T3-Pet-*.zip release-assets/releases-*.json; do
+            if [ -f "$f" ]; then FILES+=("$f"); fi
+          done
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release edit "$TAG" --title "T3 Pet ${VER}" --notes-file release-notes.md
             gh release upload "$TAG" "${FILES[@]}" --clobber
