@@ -2421,6 +2421,7 @@ async function testVoice() {
 async function runAll() {
   await require('./mac-updater-test')();
   await require('./panel-updater-test')();
+  await require('./update-integration-test')();
   await testUpdater();
   console.log('update checks passed');
   testSettingsUtil();
