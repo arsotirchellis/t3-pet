@@ -97,14 +97,14 @@ function main() {
       extraResources: [{ from: marker, to: 'signed-updates.json' }],
       mac: {
         ...require('../package.json').build.mac,
-        identity: process.env.CSC_NAME,
+        identity: process.env.CSC_NAME.replace(/^Developer ID Application:\s*/, '').trim(),
         hardenedRuntime: true,
         notarize: true,
         target: [{ target: 'dmg', arch: ['arm64', 'x64'] }, { target: 'zip', arch: ['arm64', 'x64'] }],
         artifactName: 'T3-Pet-${version}-${arch}.${ext}',
       },
     }));
-    run(BUILDER, ['--mac', '--publish', 'never', '--config', config], { CSC_IDENTITY_AUTO_DISCOVERY: 'true' });
+    run(BUILDER, ['--mac', '--publish', 'never', '--config', config], { CSC_IDENTITY_AUTO_DISCOVERY: 'true', CSC_NAME: process.env.CSC_NAME.replace(/^Developer ID Application:\s*/, '').trim() });
     run(process.execPath, ['tools/update-manifests.js']);
     return;
   }

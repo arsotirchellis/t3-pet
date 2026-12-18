@@ -60,7 +60,7 @@ In GitHub Actions, configure these repository secrets:
 - `MAC_CSC_KEY_PASSWORD` — the P12 password.
 - `APPLE_ID` and `APPLE_APP_SPECIFIC_PASSWORD` — the notarization account credentials.
 
-Configure repository variables `MAC_CSC_NAME` (the full Developer ID Application identity),
+Configure repository variables `MAC_CSC_NAME` (the identity name, for example `Example Maintainer (ABCDEFGHIJ)`; a leading `Developer ID Application:` is also accepted),
 `APPLE_TEAM_ID`, and `MAC_SIGNED_UPDATES=true`. These settings belong to the maintainer.
 The release workflow then builds signed, hardened, notarized DMGs and ZIPs plus
 `releases-arm64.json` and `releases-x64.json`. All files must be uploaded to the same GitHub release.
@@ -96,6 +96,9 @@ see below) and greets you with **Scout**, the default pet.
     Developer ID signed build can prompt macOS to allow access to *T3 Pet Safe Storage*. Enter your
     Mac login password and choose **Always Allow**. Releases signed by the same Developer ID identity
     should keep that access. If you use ad-hoc builds, their changing signatures can prompt again.
+  - If an ad-hoc update repeatedly prompts for Keychain access, quit T3 Pet and run
+    `security delete-generic-password -s "T3 Pet Safe Storage"`, then reopen and sign in again.
+    This removes the encryption key, so saved credentials must be entered again.
   - **Menu bar icon behind the notch.** On a MacBook with a camera notch and a full menu bar, macOS
     can hide the icon behind the notch. Right-click the pet for the same menu.
 

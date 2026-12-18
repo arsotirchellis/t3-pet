@@ -80,21 +80,20 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Build macOS releases
+      - name: Build ad-hoc macOS releases
+        if: vars.MAC_SIGNED_UPDATES != 'true'
+        run: npm run dist:mac
+
+      - name: Build signed macOS releases
+        if: vars.MAC_SIGNED_UPDATES == 'true'
         env:
-          SIGNED_UPDATES: ${{ vars.MAC_SIGNED_UPDATES }}
           CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
           CSC_NAME: ${{ vars.MAC_CSC_NAME }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
-        run: |
-          if [ "$SIGNED_UPDATES" = "true" ]; then
-            node tools/build-mac.js --signed
-          else
-            npm run dist:mac
-          fi
+        run: node tools/build-mac.js --signed
 
       - name: Verify macOS artifacts
         shell: bash
