@@ -47,8 +47,29 @@ async function testMacUpdater() {
   });
   native.emit('update-downloaded', {}, '', '0.5.0');
   assert.equal(invalid.getState().status, 'error');
+  assert.equal(invalid.getState().available, false, 'a rejected version must not offer retry installation');
   await invalid.openUpdate();
   assert.equal(installs, 1, 'a downgrade must not install');
+  let recovered = false;
+  const brokenNative = new EventEmitter();
+  brokenNative.setFeedURL = () => {};
+  brokenNative.quitAndInstall = () => { throw new Error('restart failed'); };
+  const app = { getVersion: () => '0.5.1', isQuitting: false };
+  const broken = new MacUpdater({ app, autoUpdater: brokenNative,
+    beforeInstall: async () => { app.isQuitting = true; },
+    installFailed: () => { recovered = true; },
+  });
+  brokenNative.emit('update-downloaded', {}, '', '0.5.2');
+  const failure = await broken.openUpdate();
+  assert.equal(failure.status, 'ready');
+  assert.equal(failure.error, 'restart failed');
+  assert.equal(app.isQuitting, false);
+  assert.equal(recovered, true, 'failed installs restore normal cleanup and polling');
+  assert.equal(broken.installing, false);
+  const readOnly = new EventEmitter();
+  readOnly.setFeedURL = () => { throw new Error('read-only volume'); };
+  assert.throws(() => new MacUpdater({ app, autoUpdater: readOnly }), /read-only/);
+  assert.equal(readOnly.listenerCount('error'), 0, 'failed construction leaves no native listeners');
   native.emit('update-not-available');
   assert.equal(invalid.getState().status, 'up-to-date');
 }

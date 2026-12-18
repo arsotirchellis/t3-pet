@@ -139,6 +139,13 @@ class UpdateManager extends EventEmitter {
     return state;
   }
 
+  dispose() {
+    if (!this.downloadPath) return;
+    const directory = path.dirname(this.downloadPath);
+    this.downloadPath = null;
+    try { fs.rmSync(directory, { recursive: true, force: true }); } catch {}
+  }
+
   async check() {
     if (this.checking) return this.checking;
     if (this.downloadPromise) return this.getState();
@@ -154,7 +161,7 @@ class UpdateManager extends EventEmitter {
         if (!response.ok) throw new Error(`GitHub returned HTTP ${response.status}.`);
         const release = await response.json();
         const info = releaseInfo(release, this.currentVersion, this.platform, this.arch);
-        if (info.downloadUrl !== this.info?.downloadUrl || info.sha256 !== this.info?.sha256) this.downloadPath = null;
+        if (info.downloadUrl !== this.info?.downloadUrl || info.sha256 !== this.info?.sha256) this.dispose();
         this.info = info;
         return this.setState({
           ...publicReleaseInfo(info),
@@ -182,8 +189,13 @@ class UpdateManager extends EventEmitter {
 
   async openDownloadedInstaller() {
     if (!this.downloadPath || !fs.existsSync(this.downloadPath)) throw new Error('The installer file is no longer available. Try downloading it again.');
-    const error = await this.shell.openPath(this.downloadPath);
-    if (error) throw new Error(error);
+    try {
+      const error = await this.shell.openPath(this.downloadPath);
+      if (error) throw new Error(error);
+    } catch (error) {
+      this.dispose();
+      throw error;
+    }
     return this.setState({ status: 'opened', progress: 100, error: null, message: installMessage(this.platform) });
   }
 
@@ -234,7 +246,7 @@ class UpdateManager extends EventEmitter {
       }
       if (!response.ok) throw new Error(`The installer download failed with HTTP ${response.status}.`);
       if (!response.body) throw new Error('GitHub returned an empty installer download.');
-      const expectedLength = Number(response.headers.get('content-length')) || 0;
+      const expectedLength = Number(response.headers.get('content-length')) || this.info.assetSize || 0;
       if (expectedLength > MAX_DOWNLOAD_BYTES || (this.info.assetSize && this.info.assetSize > MAX_DOWNLOAD_BYTES)) {
         throw new Error('The installer is larger than the allowed download size.');
       }

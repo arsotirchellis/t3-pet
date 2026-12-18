@@ -537,7 +537,7 @@ function requestPoll() {
 }
 
 async function poll() {
-  if (polling) return;
+  if (polling || app.isQuitting) return;
   polling = true;
   let finished;
   pollPromise = new Promise(r => { finished = r; });
@@ -594,6 +594,7 @@ async function pollNow() {
 }
 
 function startPolling() {
+  if (app.isQuitting) return;
   clearInterval(pollTimer);
   requestPoll();
   pollTimer = setInterval(poll, Math.max(1500, settings.pollMs || 3000));
@@ -1160,6 +1161,8 @@ app.on('child-process-gone', (_e, d) => {
 let quittingCleanupDone = false;
 app.on('before-quit', e => {
   app.isQuitting = true;
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  updateManager?.dispose?.();
   if (petRecreateTimer) { clearTimeout(petRecreateTimer); petRecreateTimer = null; }
   if (petUnresponsiveTimer) { clearTimeout(petUnresponsiveTimer); petUnresponsiveTimer = null; }
   if (updateCheckTimer) { clearInterval(updateCheckTimer); updateCheckTimer = null; }
@@ -1214,21 +1217,37 @@ app.whenReady().then(() => {
   fs.mkdirSync(RUNS_DIR, { recursive: true });
   const signedUpdates = IS_MAC && app.isPackaged
     && fs.existsSync(path.join(process.resourcesPath, 'signed-updates.json'));
-  updateManager = signedUpdates ? new MacUpdater({
-    app,
-    autoUpdater: require('electron').autoUpdater,
-    beforeInstall: async () => {
-      // Squirrel closes windows before before-quit. Finish temporary session cleanup first.
-      voice.dispose();
-      builder.cancel();
-      const cleanup = [t3.cleanup().catch(() => {})];
-      const sid = memorySecrets.read && memorySecrets.read.sessionId;
-      if (sid) cleanup.push(t3.revokeSession(sid).catch(() => {}));
-      await Promise.race([Promise.allSettled(cleanup), new Promise(resolve => setTimeout(resolve, 3000))]);
-      quittingCleanupDone = true;
-      app.isQuitting = true;
-    },
-  }) : new UpdateManager({
+  try {
+    if (signedUpdates) updateManager = new MacUpdater({
+      app,
+      autoUpdater: require('electron').autoUpdater,
+      beforeInstall: async () => {
+        // Squirrel closes windows before before-quit. Finish temporary session cleanup first.
+        app.isQuitting = true;
+        if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+        if (updateCheckTimer) { clearInterval(updateCheckTimer); updateCheckTimer = null; }
+        if (pollPromise) await pollPromise;
+        voice.dispose();
+        builder.cancel();
+        const cleanup = [t3.cleanup().catch(() => {})];
+        const sid = memorySecrets.read && memorySecrets.read.sessionId;
+        delete memorySecrets.read;
+        if (sid) cleanup.push(t3.revokeSession(sid).catch(() => {}));
+        await Promise.race([Promise.allSettled(cleanup), new Promise(resolve => setTimeout(resolve, 3000))]);
+        quittingCleanupDone = true;
+        app.isQuitting = true;
+      },
+      installFailed: () => {
+        quittingCleanupDone = false;
+        startPolling();
+        updateCheckTimer = setInterval(() => updateManager.check().catch(console.error), CHECK_INTERVAL_MS);
+        updateCheckTimer.unref();
+      },
+    });
+  } catch (error) {
+    console.error('[updates] Native updater unavailable:', error.message);
+  }
+  if (!updateManager) updateManager = new UpdateManager({
     app,
     shell,
     platform: process.platform,
@@ -1236,6 +1255,7 @@ app.whenReady().then(() => {
   });
   updateManager.on('state', state => send(panelWin, 'updates:state', state));
   const checkForUpdates = async () => {
+    if (app.isQuitting) return;
     try { await updateManager.check(); }
     catch (error) { console.error('[updates]', error.message); }
   };

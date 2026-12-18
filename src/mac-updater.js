@@ -3,11 +3,12 @@ const { EventEmitter } = require('node:events');
 const { compareVersions, RELEASES_URL } = require('./updater');
 
 class MacUpdater extends EventEmitter {
-  constructor({ app, autoUpdater, beforeInstall = async () => {} }) {
+  constructor({ app, autoUpdater, beforeInstall = async () => {}, installFailed = () => {} }) {
     super();
     this.app = app;
     this.autoUpdater = autoUpdater;
     this.beforeInstall = beforeInstall;
+    this.installFailed = installFailed;
     this.installing = false;
     this.state = {
       status: 'idle', currentVersion: app.getVersion(), available: false,
@@ -28,7 +29,7 @@ class MacUpdater extends EventEmitter {
         if (compareVersions(version, app.getVersion()) <= 0) throw new Error('The downloaded update is not newer than this app.');
         this.publish({ status: 'ready', available: true, latestVersion: version, error: null });
       } catch (error) {
-        this.publish({ status: 'error', error: error.message });
+        this.publish({ status: 'error', available: false, error: error.message });
       }
     });
   }
@@ -45,7 +46,7 @@ class MacUpdater extends EventEmitter {
     if (['checking', 'downloading', 'ready', 'installing'].includes(this.state.status)) return this.getState();
     this.publish({ status: 'checking', error: null });
     try { this.autoUpdater.checkForUpdates(); }
-    catch (error) { this.publish({ status: 'error', error: error.message }); }
+    catch (error) { this.publish({ status: 'error', available: false, error: error.message }); }
     return this.getState();
   }
 
@@ -59,6 +60,7 @@ class MacUpdater extends EventEmitter {
     } catch (error) {
       this.installing = false;
       this.app.isQuitting = false;
+      this.installFailed();
       this.publish({ status: 'ready', error: error.message });
     }
     return this.getState();

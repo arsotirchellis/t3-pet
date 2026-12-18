@@ -95,6 +95,7 @@ async function testUpdater() {
   assert.strictEqual(releaseInfo({ ...release, assets: [{ ...release.assets[0], browser_download_url: release.assets[0].browser_download_url.replace('/v0.5.2/', '/v0.5.1/') }] }, '0.5.1', 'darwin', 'arm64').canInstall, false, 'the asset must use the selected release tag');
 
   await withTempDir('t3pet-updater-', async tempDir => {
+    let openError = '';
     let openedPath = '';
     let openCount = 0;
     let checkCount = 0;
@@ -121,7 +122,7 @@ async function testUpdater() {
     };
     const manager = new UpdateManager({
       app: { isPackaged: true, getVersion: () => '0.5.1', getPath: () => tempDir },
-      shell: { openPath: async file => { openCount++; openedPath = file; return ''; }, openExternal: async () => {} },
+      shell: { openPath: async file => { openCount++; openedPath = file; return openError; }, openExternal: async () => {} },
       platform: 'darwin',
       arch: 'arm64',
       fetchImpl,
@@ -168,6 +169,17 @@ async function testUpdater() {
     assert.strictEqual(opened.status, 'opened');
     assert.ok(openedPath.endsWith(assetName));
     assert.deepStrictEqual(fs.readFileSync(openedPath), installer, 'the verified installer is opened after download');
+    const previousPath = openedPath;
+    openError = 'mount failed';
+    assert.equal((await manager.openUpdate()).status, 'error');
+    assert.equal(manager.downloadPath, null, 'failed open invalidates the cached installer');
+    assert.equal(fs.existsSync(previousPath), false, 'failed installer is removed');
+    openError = '';
+    assert.equal((await manager.openUpdate()).status, 'opened');
+    assert.equal(cdnRequests, 3, 'retry fetches a fresh installer');
+    manager.dispose();
+    assert.equal(fs.existsSync(openedPath), false, 'shutdown removes downloaded installers');
+
 
     let releasePage;
     const source = new UpdateManager({
@@ -2408,6 +2420,7 @@ async function testVoice() {
 
 async function runAll() {
   await require('./mac-updater-test')();
+  await require('./panel-updater-test')();
   await testUpdater();
   console.log('update checks passed');
   testSettingsUtil();
