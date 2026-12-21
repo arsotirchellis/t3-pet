@@ -217,9 +217,9 @@ jobs:
             echo ""
             echo "- **Windows:** download \`${WIN_EXE}\` and run it (per-user, no admin rights). The installer is not code-signed yet, so SmartScreen may say *Windows protected your PC*: choose **More info → Run anyway**."
             if [ -f release-assets/releases-arm64.json ]; then
-              echo "- **macOS:** open the DMG and drag **T3 Pet** to Applications for the first install. Subsequent signed releases download inside T3 Pet. Choose **Restart to update** to install and reopen."
+              echo "- **macOS:** download \`${ARM_DMG}\` (Apple silicon) or \`${X64_DMG}\` (Intel), open it and drag **T3 Pet** to Applications for the first install. Subsequent signed releases download inside T3 Pet — choose **Restart to update** to install and reopen."
             else
-            echo "- **macOS:** download \`${ARM_DMG}\` (Apple silicon) or \`${X64_DMG}\` (Intel), open it and drag **T3 Pet** to Applications. The app is ad-hoc signed but not notarized, so on first launch open **System Settings → Privacy & Security → Open Anyway** (on macOS before Sequoia 15, **right-click → Open** also works). After updating from a previous build, macOS may ask once for access to *T3 Pet Safe Storage*: enter your login password and choose **Always Allow**."
+              echo "- **macOS:** download \`${ARM_DMG}\` (Apple silicon) or \`${X64_DMG}\` (Intel), open it and drag **T3 Pet** to Applications. The app is ad-hoc signed but not notarized, so on first launch open **System Settings → Privacy & Security → Open Anyway** (on macOS before Sequoia 15, **right-click → Open** also works). After updating from a previous build, macOS may ask once for access to *T3 Pet Safe Storage*: enter your login password and choose **Always Allow**."
             fi
             echo ""
             echo "Full details are in the [README](https://github.com/${REPO}#readme)."

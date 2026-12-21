@@ -1162,7 +1162,7 @@ let quittingCleanupDone = false;
 app.on('before-quit', e => {
   app.isQuitting = true;
   if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
-  updateManager?.dispose?.();
+  updateManager?.dispose?.({ keepOpened: true });
   if (petRecreateTimer) { clearTimeout(petRecreateTimer); petRecreateTimer = null; }
   if (petUnresponsiveTimer) { clearTimeout(petUnresponsiveTimer); petUnresponsiveTimer = null; }
   if (updateCheckTimer) { clearInterval(updateCheckTimer); updateCheckTimer = null; }
@@ -1226,7 +1226,7 @@ app.whenReady().then(() => {
         app.isQuitting = true;
         if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
         if (updateCheckTimer) { clearInterval(updateCheckTimer); updateCheckTimer = null; }
-        if (pollPromise) await pollPromise;
+        if (pollPromise) await Promise.race([pollPromise.catch(() => {}), new Promise(resolve => setTimeout(resolve, 3000))]);
         voice.dispose();
         builder.cancel();
         const cleanup = [t3.cleanup().catch(() => {})];
@@ -1240,7 +1240,11 @@ app.whenReady().then(() => {
       installFailed: () => {
         quittingCleanupDone = false;
         startPolling();
-        updateCheckTimer = setInterval(() => updateManager.check().catch(console.error), CHECK_INTERVAL_MS);
+        if (updateCheckTimer) clearInterval(updateCheckTimer);
+        updateCheckTimer = setInterval(() => {
+          if (app.isQuitting) return;
+          updateManager.check().catch(console.error);
+        }, CHECK_INTERVAL_MS);
         updateCheckTimer.unref();
       },
     });

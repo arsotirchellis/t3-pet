@@ -177,8 +177,20 @@ async function testUpdater() {
     openError = '';
     assert.equal((await manager.openUpdate()).status, 'opened');
     assert.equal(cdnRequests, 3, 'retry fetches a fresh installer');
+    manager.dispose({ keepOpened: true });
+    assert.equal(fs.existsSync(openedPath), true, 'quitting right after opening keeps the active installer intact');
+    fs.writeFileSync(openedPath, Buffer.from('corrupted cached installer'));
+    assert.equal((await manager.openUpdate()).status, 'opened');
+    assert.equal(cdnRequests, 4, 'tampered cached installer is discarded and re-downloaded');
+    assert.deepStrictEqual(fs.readFileSync(openedPath), installer, 're-downloaded installer matches expected payload');
+    const staleDir = fs.mkdtempSync(path.join(tempDir, 't3-pet-update-'));
+    const oldTime = new Date(Date.now() - 48 * 60 * 60 * 1000);
+    fs.utimesSync(staleDir, oldTime, oldTime);
+    manager.cleanupStaleDownloads();
+    assert.equal(fs.existsSync(staleDir), false, 'stale update directories from prior sessions are pruned');
+    assert.equal(fs.existsSync(openedPath), true, 'active installer directory is not pruned');
     manager.dispose();
-    assert.equal(fs.existsSync(openedPath), false, 'shutdown removes downloaded installers');
+    assert.equal(fs.existsSync(openedPath), false, 'explicit dispose removes downloaded installers');
 
 
     let releasePage;

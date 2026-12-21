@@ -86,7 +86,10 @@ function main() {
     for (const name of ['CSC_LINK', 'CSC_KEY_PASSWORD', 'CSC_NAME', 'APPLE_ID', 'APPLE_APP_SPECIFIC_PASSWORD', 'APPLE_TEAM_ID']) {
       if (!process.env[name]) throw new Error(`Signed releases require ${name}.`);
     }
+    const identity = process.env.CSC_NAME.replace(/^Developer ID Application:\s*/, '').trim();
+    if (!identity) throw new Error('Signed releases require a non-empty CSC_NAME.');
     fs.mkdirSync(DIST, { recursive: true });
+    for (const dir of ['mac', 'mac-arm64']) fs.rmSync(path.join(DIST, dir), { recursive: true, force: true });
     const marker = path.join(DIST, 'signed-updates.json');
     fs.writeFileSync(marker, JSON.stringify({ enabled: true }));
     const config = path.join(DIST, 'signed-build.json');
@@ -97,14 +100,14 @@ function main() {
       extraResources: [{ from: marker, to: 'signed-updates.json' }],
       mac: {
         ...require('../package.json').build.mac,
-        identity: process.env.CSC_NAME.replace(/^Developer ID Application:\s*/, '').trim(),
+        identity,
         hardenedRuntime: true,
         notarize: true,
         target: [{ target: 'dmg', arch: ['arm64', 'x64'] }, { target: 'zip', arch: ['arm64', 'x64'] }],
         artifactName: 'T3-Pet-${version}-${arch}.${ext}',
       },
     }));
-    run(BUILDER, ['--mac', '--publish', 'never', '--config', config], { CSC_IDENTITY_AUTO_DISCOVERY: 'true', CSC_NAME: process.env.CSC_NAME.replace(/^Developer ID Application:\s*/, '').trim() });
+    run(BUILDER, ['--mac', '--publish', 'never', '--config', config], { CSC_IDENTITY_AUTO_DISCOVERY: 'true', CSC_NAME: identity });
     run(process.execPath, ['tools/update-manifests.js']);
     return;
   }

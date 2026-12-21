@@ -346,8 +346,8 @@ function renderUpdate(state) {
   updateState = state;
   if (manualUpdateCheck && !['checking', 'idle'].includes(state.status)) {
     manualUpdateCheck = false;
-    if (state.status === 'up-to-date') say('T3 Pet is up to date.', 'ok');
-    else if (state.error) say(state.error, 'error');
+    if (state.status === 'up-to-date') say(`T3 Pet is up to date${state.currentVersion ? ` (v${state.currentVersion})` : ''}.`, 'ok');
+    else if ((state.status === 'error' || state.status === 'check-error') && state.error) say(state.error, 'error');
   }
   const status = state.status || 'idle';
   const version = state.latestVersion ? `v${state.latestVersion}` : '';

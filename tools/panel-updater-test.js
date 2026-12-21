@@ -15,8 +15,11 @@ module.exports = async function testPanelUpdater() {
       checkUpdates: async () => ({ status: 'checking', automatic: true }),
     } },
   });
-  const source = fs.readFileSync(require.resolve('../src/renderer/panel.js'), 'utf8');
-  vm.runInContext(source.slice(source.indexOf('let updateState = null;'), source.indexOf("$('#checkUpdates').addEventListener")), context);
+  const source = fs.readFileSync(require.resolve('../src/renderer/panel.js'), 'utf8').replace(/\r\n/g, '\n');
+  const start = source.indexOf('let updateState = null;');
+  const end = source.indexOf("$('#checkUpdates').addEventListener");
+  assert.ok(start >= 0 && end > start, 'failed to locate updater UI block in src/renderer/panel.js');
+  vm.runInContext(source.slice(start, end), context);
   const render = state => context.renderUpdate({ available: true, canInstall: true, ...state });
   render({ status: 'downloading', automatic: true, progress: null });
   assert.equal($('#updateTitle').textContent, 'Downloading T3 Pet update…');

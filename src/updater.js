@@ -103,6 +103,17 @@ function publicReleaseInfo(info) {
   return publicInfo;
 }
 
+async function sha256File(filePath) {
+  const hash = crypto.createHash('sha256');
+  await pipeline(fs.createReadStream(filePath), new Transform({
+    transform(chunk, _encoding, callback) {
+      hash.update(chunk);
+      callback();
+    },
+  }));
+  return hash.digest('hex');
+}
+
 class UpdateManager extends EventEmitter {
   constructor({ app, shell, platform = process.platform, arch = process.arch, fetchImpl = globalThis.fetch } = {}) {
     super();
@@ -116,6 +127,7 @@ class UpdateManager extends EventEmitter {
     this.downloadPromise = null;
     this.info = null;
     this.downloadPath = null;
+    this.cleanedStale = false;
     this.state = {
       status: 'idle',
       currentVersion: this.currentVersion,
@@ -139,16 +151,41 @@ class UpdateManager extends EventEmitter {
     return state;
   }
 
-  dispose() {
+  dispose({ keepOpened = false } = {}) {
     if (!this.downloadPath) return;
+    if (keepOpened && this.state.status === 'opened') return;
     const directory = path.dirname(this.downloadPath);
     this.downloadPath = null;
     try { fs.rmSync(directory, { recursive: true, force: true }); } catch {}
   }
 
+  cleanupStaleDownloads(maxAgeMs = 24 * 60 * 60 * 1000) {
+    if (!this.app || typeof this.app.getPath !== 'function') return;
+    let tempRoot;
+    try { tempRoot = this.app.getPath('temp'); } catch { return; }
+    if (!tempRoot) return;
+    const activeDir = this.downloadPath ? path.resolve(path.dirname(this.downloadPath)) : null;
+    const cutoff = Date.now() - maxAgeMs;
+    try {
+      for (const entry of fs.readdirSync(tempRoot, { withFileTypes: true })) {
+        if (!entry.isDirectory() || !entry.name.startsWith('t3-pet-update-')) continue;
+        const full = path.resolve(tempRoot, entry.name);
+        if (activeDir && full === activeDir) continue;
+        try {
+          const stat = fs.statSync(full);
+          if (stat.mtimeMs <= cutoff) fs.rmSync(full, { recursive: true, force: true });
+        } catch {}
+      }
+    } catch {}
+  }
+
   async check() {
     if (this.checking) return this.checking;
     if (this.downloadPromise) return this.getState();
+    if (!this.cleanedStale) {
+      this.cleanedStale = true;
+      this.cleanupStaleDownloads();
+    }
     this.checking = Promise.resolve().then(async () => {
       this.setState({ status: 'checking', error: null });
       try {
@@ -210,9 +247,19 @@ class UpdateManager extends EventEmitter {
 
   async performUpdate() {
     if (!this.info || !this.info.available) return this.getState();
-    if (this.downloadPath && fs.existsSync(this.downloadPath)) {
-      try { return await this.openDownloadedInstaller(); }
-      catch (error) { return this.setState({ status: 'error', available: true, canInstall: true, error: error.message }); }
+    if (this.downloadPath) {
+      if (!fs.existsSync(this.downloadPath)) {
+        this.dispose();
+      } else {
+        let verified = false;
+        try { verified = (await sha256File(this.downloadPath)) === this.info.sha256; } catch {}
+        if (!verified) {
+          this.dispose();
+        } else {
+          try { return await this.openDownloadedInstaller(); }
+          catch (error) { return this.setState({ status: 'error', available: true, canInstall: true, error: error.message }); }
+        }
+      }
     }
     if (!this.app.isPackaged || !this.info.canInstall) {
       try {

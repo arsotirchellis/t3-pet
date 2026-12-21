@@ -9,8 +9,11 @@ const { UpdateManager } = require('../src/updater');
 
 module.exports = async function testUpdateIntegration() {
   // Exercise the actual startup selection and shutdown callbacks without starting Electron or T3 sessions.
-  const source = fs.readFileSync(require.resolve('../src/main.js'), 'utf8');
-  const initialization = source.slice(source.indexOf('  try {\n    if (signedUpdates)'), source.indexOf("  updateManager.on('state'"));
+  const source = fs.readFileSync(require.resolve('../src/main.js'), 'utf8').replace(/\r\n/g, '\n');
+  const initStart = source.indexOf('  try {\n    if (signedUpdates)');
+  const initEnd = source.indexOf("  updateManager.on('state'");
+  assert.ok(initStart >= 0 && initEnd > initStart, 'failed to locate updater initialization block in src/main.js');
+  const initialization = source.slice(initStart, initEnd);
   const native = new EventEmitter();
   native.setFeedURL = () => { throw new Error('read-only volume'); };
   const app = { isPackaged: true, getVersion: () => '0.5.1' };
