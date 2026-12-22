@@ -14,6 +14,8 @@ const { TaskSource } = require('./tasks');
 const { VoiceSessionManager } = require('./voice');
 const { IS_WIN, IS_MAC, defaultPython, defaultT3App, openT3App, setMacDevLoginItem } = require('./platform');
 const { normalizeSettings, sanitizeSettingPatch, parseThreadKey, isSafeId } = require('./settings-util');
+const { CHECK_INTERVAL_MS, RELEASES_URL, UpdateManager } = require('./updater');
+const { MacUpdater } = require('./mac-updater');
 
 const APP_ID = 'dev.t3pet.desktop';
 app.setName('T3 Pet');
@@ -76,6 +78,8 @@ let snapshot = null;
 let lastGoodSnapshot = null;
 let consecutivePollErrors = 0;
 let pollTimer = null;
+let updateCheckTimer = null;
+let updateManager = null;
 let polling = false;
 let pollPromise = null;
 let repollRequested = false;
@@ -533,7 +537,7 @@ function requestPoll() {
 }
 
 async function poll() {
-  if (polling) return;
+  if (polling || app.isQuitting) return;
   polling = true;
   let finished;
   pollPromise = new Promise(r => { finished = r; });
@@ -590,6 +594,7 @@ async function pollNow() {
 }
 
 function startPolling() {
+  if (app.isQuitting) return;
   clearInterval(pollTimer);
   requestPoll();
   pollTimer = setInterval(poll, Math.max(1500, settings.pollMs || 3000));
@@ -635,6 +640,7 @@ function trayMenu() {
     { label: petVisible() ? 'Hide pet' : 'Show pet', click: togglePet },
     { label: 'Bring pet back', click: resetPet },
     { label: 'Settings', click: () => openPanel('settings') },
+    { label: 'Check for updates…', click: () => { openPanel('settings'); if (updateManager) updateManager.check(); } },
     { type: 'separator' },
     { label: 'Quit T3 Pet', click: () => { app.isQuitting = true; app.quit(); } },
   ]);
@@ -938,6 +944,18 @@ handleIpc('actions:disable', 'panel', async () => {
 });
 
 handleIpc('settings:get', 'panel', () => publicSettings());
+handleIpc('updates:get', 'panel', () => updateManager ? updateManager.getState() : { status: 'idle', currentVersion: app.getVersion(), available: false });
+handleIpc('updates:check', 'panel', async () => updateManager
+  ? updateManager.check()
+  : { status: 'check-error', currentVersion: app.getVersion(), available: false, error: 'The update checker is starting.' });
+handleIpc('updates:open', 'panel', async () => updateManager
+  ? updateManager.openUpdate()
+  : { status: 'error', currentVersion: app.getVersion(), available: false, error: 'The update checker is starting.' });
+handleIpc('updates:release', 'panel', async () => {
+  if (updateManager) await updateManager.openRelease();
+  else await shell.openExternal(RELEASES_URL);
+  return { ok: true };
+});
 handleIpc('settings:set', 'panel', (_e, patch) => {
   const clean = sanitizeSettingPatch(patch, settings, DEFAULTS, { validateModelId });
   if (!Object.keys(clean).length) return publicSettings();
@@ -1160,8 +1178,11 @@ app.on('child-process-gone', (_e, d) => {
 let quittingCleanupDone = false;
 app.on('before-quit', e => {
   app.isQuitting = true;
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  updateManager?.dispose?.({ keepOpened: true });
   if (petRecreateTimer) { clearTimeout(petRecreateTimer); petRecreateTimer = null; }
   if (petUnresponsiveTimer) { clearTimeout(petUnresponsiveTimer); petUnresponsiveTimer = null; }
+  if (updateCheckTimer) { clearInterval(updateCheckTimer); updateCheckTimer = null; }
   if (themeWatcher) { themeWatcher.close(); themeWatcher = null; }
   voice.dispose();
   builder.cancel();
@@ -1211,6 +1232,57 @@ app.whenReady().then(() => {
   });
   nativeTheme.on('updated', () => { if (themeWatcher) themeWatcher.refresh(); });
   fs.mkdirSync(RUNS_DIR, { recursive: true });
+  const signedUpdates = IS_MAC && app.isPackaged
+    && fs.existsSync(path.join(process.resourcesPath, 'signed-updates.json'));
+  try {
+    if (signedUpdates) updateManager = new MacUpdater({
+      app,
+      autoUpdater: require('electron').autoUpdater,
+      beforeInstall: async () => {
+        // Squirrel closes windows before before-quit. Finish temporary session cleanup first.
+        app.isQuitting = true;
+        if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+        if (updateCheckTimer) { clearInterval(updateCheckTimer); updateCheckTimer = null; }
+        if (pollPromise) await Promise.race([pollPromise.catch(() => {}), new Promise(resolve => setTimeout(resolve, 3000))]);
+        voice.dispose();
+        builder.cancel();
+        const cleanup = [t3.cleanup().catch(() => {})];
+        const sid = memorySecrets.read && memorySecrets.read.sessionId;
+        delete memorySecrets.read;
+        if (sid) cleanup.push(t3.revokeSession(sid).catch(() => {}));
+        await Promise.race([Promise.allSettled(cleanup), new Promise(resolve => setTimeout(resolve, 3000))]);
+        quittingCleanupDone = true;
+        app.isQuitting = true;
+      },
+      installFailed: () => {
+        quittingCleanupDone = false;
+        startPolling();
+        if (updateCheckTimer) clearInterval(updateCheckTimer);
+        updateCheckTimer = setInterval(() => {
+          if (app.isQuitting) return;
+          updateManager.check().catch(console.error);
+        }, CHECK_INTERVAL_MS);
+        updateCheckTimer.unref();
+      },
+    });
+  } catch (error) {
+    console.error('[updates] Native updater unavailable:', error.message);
+  }
+  if (!updateManager) updateManager = new UpdateManager({
+    app,
+    shell,
+    platform: process.platform,
+    arch: process.arch,
+  });
+  updateManager.on('state', state => send(panelWin, 'updates:state', state));
+  const checkForUpdates = async () => {
+    if (app.isQuitting) return;
+    try { await updateManager.check(); }
+    catch (error) { console.error('[updates]', error.message); }
+  };
+  setTimeout(checkForUpdates, 3500).unref();
+  updateCheckTimer = setInterval(checkForUpdates, CHECK_INTERVAL_MS);
+  updateCheckTimer.unref();
   tray = new Tray(trayImage());
   tray.setContextMenu(trayMenu());
   if (!IS_MAC) tray.on('click', () => togglePanel('tasks'));

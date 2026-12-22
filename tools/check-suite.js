@@ -15,6 +15,7 @@ const codexAppServer = require('../src/codex-appserver');
 const watcher = require('../src/watcher');
 const { TaskSource } = require('../src/tasks');
 const voice = require('../src/voice');
+const updater = require('../src/updater');
 
 function withTempDir(prefix, fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -54,6 +55,158 @@ async function withMockFetch(mockImpl, fn) {
   } finally {
     globalThis.fetch = orig;
   }
+}
+
+// ============================================================================
+// 0. src/updater.js
+// ============================================================================
+async function testUpdater() {
+  const { API_URL, UpdateManager, assetNameFor, checksumForAsset, compareVersions, releaseInfo } = updater;
+  assert.strictEqual(compareVersions('0.5.10', '0.5.9'), 1);
+  assert.strictEqual(compareVersions('v0.5.1', '0.5.1'), 0);
+  assert.strictEqual(assetNameFor('darwin', 'arm64', '0.5.2'), 'T3-Pet-0.5.2-arm64.dmg');
+  assert.strictEqual(assetNameFor('win32', 'x64', '0.5.2'), 'T3-Pet-Setup-0.5.2.exe');
+  assert.strictEqual(assetNameFor('linux', 'x64', '0.5.2'), null);
+
+  const installer = Buffer.from('fake signed installer payload');
+  const digest = require('crypto').createHash('sha256').update(installer).digest('hex');
+  const assetName = 'T3-Pet-0.5.2-arm64.dmg';
+  const release = {
+    tag_name: 'v0.5.2',
+    published_at: '2026-01-01T00:00:00Z',
+    body: `## Checksums\n| File | SHA-256 |\n| --- | --- |\n| \`${assetName}\` | \`${digest}\` |`,
+    assets: [{
+      name: assetName,
+      size: installer.length,
+      browser_download_url: `https://github.com/arsotirchellis/t3-pet/releases/download/v0.5.2/${assetName}`,
+    }],
+  };
+  assert.strictEqual(checksumForAsset(release.body, release.assets[0]), digest);
+  const info = releaseInfo(release, '0.5.1', 'darwin', 'arm64');
+  assert.strictEqual(info.available, true);
+  assert.strictEqual(info.canInstall, true);
+  assert.strictEqual(info.latestVersion, '0.5.2');
+  assert.strictEqual(info.assetSize, installer.length);
+  assert.strictEqual(releaseInfo(release, '0.5.2', 'darwin', 'arm64').available, false);
+  assert.strictEqual(releaseInfo(release, '0.6.0', 'darwin', 'arm64').available, false, 'never suggest a downgrade');
+  assert.throws(() => releaseInfo({ ...release, prerelease: true }, '0.5.1', 'darwin', 'arm64'), /stable/);
+  assert.strictEqual(releaseInfo({ ...release, body: '' }, '0.5.1', 'darwin', 'arm64').canInstall, false, 'refuse an installer without a published checksum');
+  assert.strictEqual(releaseInfo({ ...release, assets: [{ ...release.assets[0], browser_download_url: 'https://example.com/installer.dmg' }] }, '0.5.1', 'darwin', 'arm64').canInstall, false, 'refuse release assets outside the official GitHub repo');
+  assert.strictEqual(releaseInfo({ ...release, assets: [{ ...release.assets[0], browser_download_url: release.assets[0].browser_download_url.replace('/v0.5.2/', '/v0.5.1/') }] }, '0.5.1', 'darwin', 'arm64').canInstall, false, 'the asset must use the selected release tag');
+
+  await withTempDir('t3pet-updater-', async tempDir => {
+    let openError = '';
+    let openedPath = '';
+    let openCount = 0;
+    let checkCount = 0;
+    let redirect = 'https://release-assets.githubusercontent.com/download';
+    let payload = installer;
+    let cdnRequests = 0;
+    let checkFails = false;
+    let installGate = Promise.resolve();
+    const fetchImpl = async (url, opts) => {
+      if (url === API_URL) {
+        assert.strictEqual(opts.redirect, 'error');
+        checkCount++;
+        return checkFails ? new Response(null, { status: 503 }) : Response.json(release);
+      }
+      if (url === release.assets[0].browser_download_url) {
+        assert.strictEqual(opts.redirect, 'manual');
+        return Response.redirect(redirect);
+      }
+      assert.strictEqual(url, 'https://release-assets.githubusercontent.com/download');
+      assert.strictEqual(opts.redirect, 'error');
+      cdnRequests++;
+      await installGate;
+      return new Response(payload, { headers: { 'content-length': String(payload.length) } });
+    };
+    const manager = new UpdateManager({
+      app: { isPackaged: true, getVersion: () => '0.5.1', getPath: () => tempDir },
+      shell: { openPath: async file => { openCount++; openedPath = file; return openError; }, openExternal: async () => {} },
+      platform: 'darwin',
+      arch: 'arm64',
+      fetchImpl,
+    });
+    const [checked, concurrentCheck] = await Promise.all([manager.check(), manager.check()]);
+    assert.deepStrictEqual(concurrentCheck, checked);
+    assert.strictEqual(checkCount, 1, 'concurrent checks share a single request');
+    assert.strictEqual(checked.status, 'available');
+    assert.strictEqual(checked.canInstall, true);
+
+    checkFails = true;
+    const failedCheck = await manager.check();
+    assert.strictEqual(failedCheck.status, 'check-error');
+    assert.strictEqual(failedCheck.available, true, 'a failed refresh preserves the last known update');
+    checkFails = false;
+    assert.strictEqual((await manager.check()).status, 'available');
+
+    redirect = 'https://example.com/download';
+    assert.match((await manager.openUpdate()).error, /unexpected download host/);
+    assert.strictEqual(cdnRequests, 0, 'untrusted redirects are rejected before making a request');
+
+    redirect = 'https://release-assets.githubusercontent.com/download';
+    payload = Buffer.from('wrong installer bytes');
+    assert.match((await manager.openUpdate()).error, /checksum did not match/);
+    assert.deepStrictEqual(fs.readdirSync(tempDir), [], 'an invalid installer is removed');
+    assert.strictEqual(openCount, 0);
+
+    payload = installer;
+    let finishDownload;
+    installGate = new Promise(resolve => { finishDownload = resolve; });
+    const first = manager.openUpdate();
+    const second = manager.openUpdate();
+    await Promise.resolve();
+    const duringDownload = await manager.check();
+    assert.strictEqual(duringDownload.status, 'downloading');
+    await manager.openRelease();
+    assert.strictEqual(manager.getState().status, 'downloading', 'release notes do not change download state');
+    assert.strictEqual(checkCount, 3, 'a download does not race with another release lookup');
+    finishDownload();
+    const [opened, secondResult] = await Promise.all([first, second]);
+    assert.deepStrictEqual(secondResult, opened);
+    assert.strictEqual(cdnRequests, 2, 'one failed download and one shared retry');
+    assert.strictEqual(openCount, 1, 'concurrent clicks open the installer once');
+    assert.strictEqual(opened.status, 'opened');
+    assert.ok(openedPath.endsWith(assetName));
+    assert.deepStrictEqual(fs.readFileSync(openedPath), installer, 'the verified installer is opened after download');
+    const previousPath = openedPath;
+    openError = 'mount failed';
+    assert.equal((await manager.openUpdate()).status, 'error');
+    assert.equal(manager.downloadPath, null, 'failed open invalidates the cached installer');
+    assert.equal(fs.existsSync(previousPath), false, 'failed installer is removed');
+    openError = '';
+    assert.equal((await manager.openUpdate()).status, 'opened');
+    assert.equal(cdnRequests, 3, 'retry fetches a fresh installer');
+    manager.dispose({ keepOpened: true });
+    assert.equal(fs.existsSync(openedPath), true, 'quitting right after opening keeps the active installer intact');
+    fs.writeFileSync(openedPath, Buffer.from('corrupted cached installer'));
+    assert.equal((await manager.openUpdate()).status, 'opened');
+    assert.equal(cdnRequests, 4, 'tampered cached installer is discarded and re-downloaded');
+    assert.deepStrictEqual(fs.readFileSync(openedPath), installer, 're-downloaded installer matches expected payload');
+    const staleDir = fs.mkdtempSync(path.join(tempDir, 't3-pet-update-'));
+    const oldTime = new Date(Date.now() - 48 * 60 * 60 * 1000);
+    fs.utimesSync(staleDir, oldTime, oldTime);
+    manager.cleanupStaleDownloads();
+    assert.equal(fs.existsSync(staleDir), false, 'stale update directories from prior sessions are pruned');
+    assert.equal(fs.existsSync(openedPath), true, 'active installer directory is not pruned');
+    manager.dispose();
+    assert.equal(fs.existsSync(openedPath), false, 'explicit dispose removes downloaded installers');
+
+
+    let releasePage;
+    const source = new UpdateManager({
+      app: { isPackaged: false, getVersion: () => '0.5.1' },
+      shell: { openExternal: async url => { releasePage = url; } },
+      platform: 'darwin',
+      arch: 'arm64',
+      fetchImpl,
+    });
+    assert.strictEqual((await source.check()).canInstall, false);
+    assert.strictEqual((await source.openUpdate()).status, 'opened-release');
+    assert.ok(releasePage.endsWith('/releases/tag/v0.5.2'));
+  });
+
+
 }
 
 // ============================================================================
@@ -440,13 +593,16 @@ async function testT3Client() {
   withTempDir('t3pet-wincmd-', dir => {
     const script = path.join(dir, 't3-entry.js');
     const shim = path.join(dir, 't3.cmd');
+    const fakeNode = path.join(dir, 'node.exe');
     fs.writeFileSync(script, '// entry\n');
     fs.writeFileSync(shim, '@echo off\r\n"%~dp0\\node.exe" "%~dp0\\t3-entry.js" %*\r\n');
+    fs.writeFileSync(fakeNode, '');
     const unwrapped = unwrapWindowsCmd(shim, ['auth', 'session', 'list']);
     assert.ok(unwrapped, 'unwrapWindowsCmd should resolve .cmd shim to js entrypoint');
     assert.strictEqual(unwrapped.args[0], script);
     assert.deepStrictEqual(unwrapped.args.slice(1), ['auth', 'session', 'list']);
     assert.strictEqual(unwrapWindowsCmd(script, []), null);
+    fs.unlinkSync(fakeNode);
 
     // Packaged Electron builds disable runAsNode: unwrapWindowsCmd must return null when no node.exe exists
     const origPath = process.env.PATH;
@@ -465,7 +621,6 @@ async function testT3Client() {
         'packaged Electron without node.exe must not fall back to ELECTRON_RUN_AS_NODE'
       );
       // When sibling node.exe IS present, unwrapWindowsCmd uses it directly
-      const fakeNode = path.join(dir, 'node.exe');
       fs.writeFileSync(fakeNode, '');
       const withSibling = unwrapWindowsCmd(shim, ['auth', 'session', 'list']);
       assert.ok(withSibling && withSibling.cmd === fakeNode && !withSibling.env, 'sibling node.exe should be used directly');
@@ -2412,6 +2567,11 @@ async function testVoice() {
 }
 
 async function runAll() {
+  await require('./mac-updater-test')();
+  await require('./panel-updater-test')();
+  await require('./update-integration-test')();
+  await testUpdater();
+  console.log('update checks passed');
   testSettingsUtil();
   testPets();
   testPlatform();

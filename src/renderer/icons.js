@@ -36,4 +36,5 @@ window.ICONS = {
   stopSquare: I('<rect x="6.5" y="6.5" width="11" height="11" rx="2" fill="currentColor" stroke="none"/>'),
   chevronUp: I('<path d="m6 15 6-6 6 6"/>'),
   arrowUp: I('<path d="M12 19V5M6 11l6-6 6 6"/>'),
+  update: I('<path d="M20 7v5h-5"/><path d="M20 12a8 8 0 1 1-2.34-5.66L20 9"/>'),
 };

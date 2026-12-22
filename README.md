@@ -31,10 +31,47 @@ Download the latest file from [Releases](https://github.com/arsotirchellis/t3-pe
   SmartScreen may say *Windows protected your PC*: choose **More info → Run anyway**. Uninstall it from
   Settings → Apps.
 - **macOS:** `T3-Pet-<version>-arm64.dmg` (Apple silicon) or `-x64.dmg` (Intel). Open it and drag
-  **T3 Pet** to Applications. The app is ad-hoc signed but not notarized (no paid Apple Developer ID
-  yet), so on first launch macOS Gatekeeper will block it — open **System Settings → Privacy & Security**
-  and choose **Open Anyway** (on older macOS releases before Sequoia 15, **right-click → Open** also
-  works). T3 Pet runs in the menu bar (no Dock icon).
+  **T3 Pet** to Applications. The first signed version is installed manually from a DMG. When the
+  release includes the signed update feeds described below, later versions can be downloaded and
+  installed from T3 Pet with **Restart to update**. Ad-hoc releases are installed from their DMGs.
+  Ad-hoc signed builds are not notarized, so macOS Gatekeeper may block the first launch. Open
+  **System Settings → Privacy & Security** and choose **Open Anyway** (on macOS before Sequoia 15,
+  right-click the app and choose **Open**). T3 Pet runs in the menu bar (no Dock icon).
+
+### Updates
+
+T3 Pet checks the latest stable GitHub release when it starts and every six hours. When a new version
+is available, its task panel shows an **Update** button; **Settings → Updates** also has **Check for
+updates**. Ad-hoc macOS and Windows updates download the matching installer and verify the SHA-256
+checksum published with the release before opening it. Ad-hoc macOS updates require quitting T3 Pet
+and replacing the app in Applications from the disk image. Signed macOS releases use Electron's
+updater and offer **Restart to update** after the download finishes. When running from source, the
+button opens the release page instead of replacing the installed app.
+
+### Signed macOS updates (maintainer setup)
+
+Developer ID releases support downloading an update in the background and **Restart to update**.
+The first Developer ID signed version must be installed manually. Subsequent releases must use
+the same Apple signing team and app identifier.
+
+In GitHub Actions, configure these repository secrets:
+
+- `MAC_CSC_LINK` — base64-encoded Developer ID Application certificate exported as a password-protected P12.
+- `MAC_CSC_KEY_PASSWORD` — the P12 password.
+- `APPLE_ID` and `APPLE_APP_SPECIFIC_PASSWORD` — the notarization account credentials.
+
+Configure repository variables `MAC_CSC_NAME` (the identity name, for example `Example Maintainer (ABCDEFGHIJ)`; a leading `Developer ID Application:` is also accepted),
+`APPLE_TEAM_ID`, and `MAC_SIGNED_UPDATES=true`. These settings belong to the maintainer.
+The release workflow then builds signed, hardened, notarized DMGs and ZIPs plus
+`releases-arm64.json` and `releases-x64.json`. All files must be uploaded to the same GitHub release.
+Signing or notarization failures stop the signed build.
+
+For a local signed build with those environment variables, run
+`node tools/build-mac.js --signed`. For an end-to-end test, install the older of two signed
+versions in Applications, publish the newer version and its feeds, then choose
+**Check for updates** and **Restart to update**. Confirm that the app reopens with the newer
+version and retained settings. Repeat for arm64 and x64. Unit tests cover the native updater
+events and restart cleanup. The replacement and macOS trust checks require the signed builds.
 
 ### From source
 
@@ -55,12 +92,13 @@ see below) and greets you with **Scout**, the default pet.
 
 - **macOS:** T3 Pet lives in the menu bar (no Dock icon). Its sign-ins and API keys are kept
   encrypted with a Keychain item named *T3 Pet Safe Storage*.
-  - **Keychain prompt after an update.** The macOS build is ad-hoc signed (free signing, no Apple
-    Developer ID), and each build has a new signature. After installing a new version, macOS may ask
-    "T3 Pet wants to use your confidential information stored in 'T3 Pet Safe Storage'". Enter your
-    login password and choose **Always Allow**. Alternatively quit T3 Pet, delete that item in Keychain
-    Access (or `security delete-generic-password -s "T3 Pet Safe Storage"`) and start it again: it
-    creates a fresh item and signs in to T3 again by itself (you lose only saved FAL/Venice keys).
+  - **Keychain prompt after changing signing identity.** Moving from an ad-hoc build to the first
+    Developer ID signed build can prompt macOS to allow access to *T3 Pet Safe Storage*. Enter your
+    Mac login password and choose **Always Allow**. Releases signed by the same Developer ID identity
+    should keep that access. If you use ad-hoc builds, their changing signatures can prompt again.
+  - If an ad-hoc update repeatedly prompts for Keychain access, quit T3 Pet and run
+    `security delete-generic-password -s "T3 Pet Safe Storage"`, then reopen and sign in again.
+    This removes the encryption key, so saved credentials must be entered again.
   - **Menu bar icon behind the notch.** On a MacBook with a camera notch and a full menu bar, macOS
     can hide the icon behind the notch. Right-click the pet for the same menu.
 
@@ -200,6 +238,7 @@ tools/                 checks, probes, icon generator
 
 ## Privacy
 
+- Update checks request public release metadata directly from GitHub. Downloads use GitHub release assets.
 - For thread watching, T3 Pet talks only to your local T3 server (which relays to your linked
   environments).
 - When you hatch a pet, **Codex** (default) sends your prompt and any selected reference image through
