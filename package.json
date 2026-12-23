@@ -79,7 +79,7 @@
         }
       ],
       "icon": "assets/icon.ico",
-      "artifactName": "T3-Pet-Setup-${version}.${ext}"
+      "artifactName": "T3-Pet-Setup.${ext}"
     },
     "nsis": {
       "oneClick": false,
@@ -116,7 +116,8 @@
       }
     },
     "dmg": {
-      "artifactName": "T3-Pet-${version}-${arch}.${ext}"
+      "title": "T3 Pet",
+      "artifactName": "T3-Pet-${arch}.${ext}"
     }
   }
 }

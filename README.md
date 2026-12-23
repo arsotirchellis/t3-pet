@@ -26,11 +26,11 @@ Requirement: [T3 Code](https://github.com/pingdotgg/t3code) installed and opened
 
 Download the latest file from [Releases](https://github.com/arsotirchellis/t3-pet/releases):
 
-- **Windows:** `T3-Pet-Setup-<version>.exe`. Run it; it installs for your user only (no admin rights),
+- **Windows:** `T3-Pet-Setup.exe`. Run it; it installs for your user only (no admin rights),
   adds Start Menu and desktop shortcuts, and starts T3 Pet. The builds are not code-signed yet, so Windows
   SmartScreen may say *Windows protected your PC*: choose **More info → Run anyway**. Uninstall it from
   Settings → Apps.
-- **macOS:** `T3-Pet-<version>-arm64.dmg` (Apple silicon) or `-x64.dmg` (Intel). Open it and drag
+- **macOS:** `T3-Pet-arm64.dmg` (Apple silicon) or `T3-Pet-x64.dmg` (Intel). Open it and drag
   **T3 Pet** to Applications. The first signed version is installed manually from a DMG. When the
   release includes the signed update feeds described below, later versions can be downloaded and
   installed from T3 Pet with **Restart to update**. Ad-hoc releases are installed from their DMGs.
@@ -66,8 +66,9 @@ The release workflow then builds signed, hardened, notarized DMGs and ZIPs plus
 `releases-arm64.json` and `releases-x64.json`. All files must be uploaded to the same GitHub release.
 Signing or notarization failures stop the signed build.
 
-For a local signed build with those environment variables, run
-`node tools/build-mac.js --signed`. For an end-to-end test, install the older of two signed
+For a local signed build using your login Keychain Developer ID certificate and an
+`xcrun notarytool` keychain profile, run `CSC_NAME="..." APPLE_KEYCHAIN_PROFILE="..." node tools/build-mac.js --signed --local`
+(or pass the CI environment variables above with `node tools/build-mac.js --signed`). For an end-to-end test, install the older of two signed
 versions in Applications, publish the newer version and its feeds, then choose
 **Check for updates** and **Restart to update**. Confirm that the app reopens with the newer
 version and retained settings. Repeat for arm64 and x64. Unit tests cover the native updater

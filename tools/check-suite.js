@@ -64,13 +64,14 @@ async function testUpdater() {
   const { API_URL, UpdateManager, assetNameFor, checksumForAsset, compareVersions, releaseInfo } = updater;
   assert.strictEqual(compareVersions('0.5.10', '0.5.9'), 1);
   assert.strictEqual(compareVersions('v0.5.1', '0.5.1'), 0);
-  assert.strictEqual(assetNameFor('darwin', 'arm64', '0.5.2'), 'T3-Pet-0.5.2-arm64.dmg');
-  assert.strictEqual(assetNameFor('win32', 'x64', '0.5.2'), 'T3-Pet-Setup-0.5.2.exe');
+  assert.strictEqual(assetNameFor('darwin', 'arm64', '0.5.2'), 'T3-Pet-arm64.dmg');
+  assert.strictEqual(assetNameFor('darwin', 'x64', '0.5.2'), 'T3-Pet-x64.dmg');
+  assert.strictEqual(assetNameFor('win32', 'x64', '0.5.2'), 'T3-Pet-Setup.exe');
   assert.strictEqual(assetNameFor('linux', 'x64', '0.5.2'), null);
 
   const installer = Buffer.from('fake signed installer payload');
   const digest = require('crypto').createHash('sha256').update(installer).digest('hex');
-  const assetName = 'T3-Pet-0.5.2-arm64.dmg';
+  const assetName = 'T3-Pet-arm64.dmg';
   const release = {
     tag_name: 'v0.5.2',
     published_at: '2026-01-01T00:00:00Z',
@@ -86,7 +87,21 @@ async function testUpdater() {
   assert.strictEqual(info.available, true);
   assert.strictEqual(info.canInstall, true);
   assert.strictEqual(info.latestVersion, '0.5.2');
+  assert.strictEqual(info.assetName, 'T3-Pet-arm64.dmg');
   assert.strictEqual(info.assetSize, installer.length);
+  const legacyAssetName = 'T3-Pet-0.5.2-arm64.dmg';
+  const legacyRelease = {
+    ...release,
+    body: `## Checksums\n| File | SHA-256 |\n| --- | --- |\n| \`${legacyAssetName}\` | \`${digest}\` |`,
+    assets: [{
+      name: legacyAssetName,
+      size: installer.length,
+      browser_download_url: `https://github.com/arsotirchellis/t3-pet/releases/download/v0.5.2/${legacyAssetName}`,
+    }],
+  };
+  const legacyInfo = releaseInfo(legacyRelease, '0.5.1', 'darwin', 'arm64');
+  assert.strictEqual(legacyInfo.canInstall, true, 'legacy versioned DMG names remain supported as fallback');
+  assert.strictEqual(legacyInfo.assetName, legacyAssetName);
   assert.strictEqual(releaseInfo(release, '0.5.2', 'darwin', 'arm64').available, false);
   assert.strictEqual(releaseInfo(release, '0.6.0', 'darwin', 'arm64').available, false, 'never suggest a downgrade');
   assert.throws(() => releaseInfo({ ...release, prerelease: true }, '0.5.1', 'darwin', 'arm64'), /stable/);

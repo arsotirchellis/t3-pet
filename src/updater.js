@@ -37,7 +37,18 @@ function compareVersions(left, right) {
   return a.prerelease.localeCompare(b.prerelease, undefined, { numeric: true });
 }
 
-function assetNameFor(platform, arch, version) {
+function assetNameFor(platform, arch, _version) {
+  if (platform === 'darwin' && ['arm64', 'x64'].includes(arch)) {
+    return `T3-Pet-${arch}.dmg`;
+  }
+  if (platform === 'win32' && arch === 'x64') {
+    return 'T3-Pet-Setup.exe';
+  }
+  return null;
+}
+
+function legacyAssetNameFor(platform, arch, version) {
+  if (!version) return null;
   if (platform === 'darwin' && ['arm64', 'x64'].includes(arch)) {
     return `T3-Pet-${version}-${arch}.dmg`;
   }
@@ -66,11 +77,16 @@ function releaseInfo(release, currentVersion, platform, arch) {
   if (!current || !latest || latest.prerelease) throw new Error('GitHub returned an invalid stable T3 Pet version.');
 
   const available = compareVersions(latest.text, current.text) > 0;
-  const assetName = available ? assetNameFor(platform, arch, latest.text) : null;
-  const asset = assetName && Array.isArray(release.assets)
-    ? release.assets.find(item => item && item.name === assetName)
+  const preferredName = available ? assetNameFor(platform, arch, latest.text) : null;
+  const legacyName = available ? legacyAssetNameFor(platform, arch, latest.text) : null;
+  const candidates = [preferredName, legacyName].filter(Boolean);
+  const asset = Array.isArray(release.assets)
+    ? candidates.map(name => release.assets.find(item => item && item.name === name)).find(Boolean) || null
     : null;
-  const expectedUrl = `https://github.com/${OWNER}/${REPO}/releases/download/${encodeURIComponent(release.tag_name)}/${assetName}`;
+  const assetName = asset ? asset.name : preferredName;
+  const expectedUrl = assetName
+    ? `https://github.com/${OWNER}/${REPO}/releases/download/${encodeURIComponent(release.tag_name)}/${assetName}`
+    : null;
   const downloadUrl = asset?.browser_download_url === expectedUrl ? expectedUrl : null;
   const sha256 = asset ? checksumForAsset(release.body, asset) : null;
   const releaseUrl = `https://github.com/${OWNER}/${REPO}/releases/tag/${encodeURIComponent(release.tag_name)}`;

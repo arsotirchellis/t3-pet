@@ -57,28 +57,70 @@ module.exports = async function testUpdateIntegration() {
   assert.equal(result.error, 'installation failed');
 
   // Run the real signed-build entry point with only external signing/build commands stubbed.
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 't3pet-signed-config-'));
-  try {
+  const buildSource = fs.readFileSync(require.resolve('./build-mac'), 'utf8');
+  const runSignedBuild = (argv, env) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 't3pet-signed-config-'));
     const calls = [];
-    const buildSource = fs.readFileSync(require.resolve('./build-mac'), 'utf8');
-    vm.runInNewContext(buildSource, {
-      __dirname: path.join(root, 'tools'), console,
-      process: { platform: 'darwin', argv: ['node', 'build-mac.js', '--signed'], execPath: process.execPath,
-        env: { CSC_LINK: 'fixture', CSC_KEY_PASSWORD: 'fixture',
-          CSC_NAME: 'Developer ID Application: Example Maintainer (ABCDEFGHIJ)',
-          APPLE_ID: 'fixture', APPLE_APP_SPECIFIC_PASSWORD: 'fixture', APPLE_TEAM_ID: 'ABCDEFGHIJ' } },
-      require: name => name === 'child_process' ? { execFileSync: (...args) => calls.push(args) }
-        : name === '../package.json' ? require('../package.json') : require(name),
-    });
-    const config = JSON.parse(fs.readFileSync(path.join(root, 'dist/signed-build.json')));
-    assert.equal(config.mac.identity, 'Example Maintainer (ABCDEFGHIJ)');
-    assert.equal(calls[0][2].env.CSC_NAME, config.mac.identity);
-    assert.equal(config.mac.hardenedRuntime, true);
-    assert.equal(config.mac.notarize, true);
-    assert.equal(config.forceCodeSigning, true);
-    assert.equal(config.mac.entitlementsInherit, 'build/entitlements.mac.plist');
-    assert.equal(calls.length, 2, 'build artifacts before generating feeds');
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true });
-  }
+    try {
+      vm.runInNewContext(buildSource, {
+        __dirname: path.join(root, 'tools'), console, Buffer,
+        process: { platform: 'darwin', argv: ['node', 'build-mac.js', ...argv], execPath: process.execPath, env },
+        require: name => name === 'child_process' ? {
+          execFileSync: (...args) => {
+            calls.push(args);
+            const [cmd, cmdArgs] = args;
+            if (cmd === '/usr/bin/security' && cmdArgs[0] === 'list-keychains') return '"/Users/test/login.keychain-db"\n';
+            if (String(cmd).includes('electron-builder')) {
+              fs.writeFileSync(path.join(root, 'dist', 'T3-Pet-arm64.dmg'), 'dmg-arm64');
+              fs.writeFileSync(path.join(root, 'dist', 'T3-Pet-x64.dmg'), 'dmg-x64');
+            }
+            return '';
+          },
+        } : name === '../package.json' ? require('../package.json') : require(name),
+      });
+      const config = JSON.parse(fs.readFileSync(path.join(root, 'dist/signed-build.json')));
+      return { config, calls };
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  };
+
+  // 1) CI signed mode (CSC_LINK temp keychain + APPLE_ID + DMG timestamp sign/notarize/staple + feeds)
+  const ciRun = runSignedBuild(['--signed'], {
+    CSC_LINK: Buffer.from('fake-p12').toString('base64'),
+    CSC_KEY_PASSWORD: 'fixture',
+    CSC_NAME: 'Developer ID Application: Example Maintainer (ABCDEFGHIJ)',
+    APPLE_ID: 'fixture', APPLE_APP_SPECIFIC_PASSWORD: 'fixture', APPLE_TEAM_ID: 'ABCDEFGHIJ',
+  });
+  assert.equal(ciRun.config.mac.identity, 'Example Maintainer (ABCDEFGHIJ)');
+  assert.equal(ciRun.config.mac.hardenedRuntime, true);
+  assert.equal(ciRun.config.mac.notarize, true);
+  assert.equal(ciRun.config.forceCodeSigning, true);
+  assert.equal(ciRun.config.mac.entitlementsInherit, 'build/entitlements.mac.plist');
+  assert.equal(ciRun.config.dmg.artifactName, 'T3-Pet-${arch}.${ext}');
+  assert.equal(ciRun.config.mac.artifactName, 'T3-Pet-${version}-${arch}.${ext}');
+  const builderCall = ciRun.calls.find(c => String(c[0]).includes('electron-builder'));
+  assert.ok(builderCall, 'electron-builder invoked');
+  assert.equal(builderCall[2].env.CSC_NAME, ciRun.config.mac.identity);
+  assert.ok(builderCall[2].env.CSC_KEYCHAIN, 'CI build passes temporary signing keychain');
+  assert.equal(builderCall[2].env.CSC_LINK, undefined, 'CSC_LINK unset after temp keychain import');
+  const codesignCalls = ciRun.calls.filter(c => c[0] === '/usr/bin/codesign');
+  assert.equal(codesignCalls.length, 2, 're-signs both arm64 and x64 DMGs with --timestamp');
+  for (const c of codesignCalls) assert.ok(c[1].includes('--timestamp'));
+  const notaryCalls = ciRun.calls.filter(c => c[0] === 'xcrun' && c[1][0] === 'notarytool');
+  assert.equal(notaryCalls.length, 2, 'notarizes both arm64 and x64 DMGs');
+  const stapleCalls = ciRun.calls.filter(c => c[0] === 'xcrun' && c[1][0] === 'stapler');
+  assert.equal(stapleCalls.length, 2, 'staples both arm64 and x64 DMGs');
+  assert.equal(ciRun.calls.at(-1)[1][0], 'tools/update-manifests.js', 'generates feeds last');
+
+  // 2) Local Keychain signed mode (--signed --local + APPLE_KEYCHAIN_PROFILE)
+  const localRun = runSignedBuild(['--signed', '--local'], {
+    CSC_NAME: 'Example Maintainer (ABCDEFGHIJ)',
+    APPLE_KEYCHAIN_PROFILE: 'example-notary-profile',
+  });
+  assert.equal(localRun.calls.some(c => c[0] === '/usr/bin/security'), false, 'local mode uses login Keychain directly');
+  const localNotaryCalls = localRun.calls.filter(c => c[0] === 'xcrun' && c[1][0] === 'notarytool');
+  assert.equal(localNotaryCalls.length, 2);
+  assert.ok(localNotaryCalls[0][1].includes('--keychain-profile'));
+  assert.ok(localNotaryCalls[0][1].includes('example-notary-profile'));
 };
