@@ -17,8 +17,14 @@ const { normalizeSettings, sanitizeSettingPatch, parseThreadKey, isSafeId } = re
 const { CHECK_INTERVAL_MS, RELEASES_URL, UpdateManager } = require('./updater');
 const { MacUpdater } = require('./mac-updater');
 
-const APP_ID = 'dev.t3pet.desktop';
-app.setName('T3 Pet');
+const PKG = require('../package.json');
+const APP_NAME = (typeof PKG.productName === 'string' && PKG.productName.trim())
+  ? PKG.productName.trim()
+  : 'T3 Pet';
+const APP_ID = (typeof PKG.appId === 'string' && PKG.appId.trim())
+  ? PKG.appId.trim()
+  : 'dev.t3pet.desktop';
+app.setName(APP_NAME);
 if (IS_WIN) app.setAppUserModelId(APP_ID);
 
 if (!app.requestSingleInstanceLock()) {
@@ -186,7 +192,14 @@ function publicSettings() {
   };
 }
 
-const t3 = new T3Client({ loadSecret, saveSecret, log: l => console.log('[t3]', l) });
+const t3 = new T3Client({
+  loadSecret,
+  saveSecret,
+  readLabel: `${APP_NAME} (read-only)`,
+  actionsLabel: `${APP_NAME} (actions)`,
+  voiceLabel: `${APP_NAME} (voice)`,
+  log: l => console.log('[t3]', l),
+});
 const tasks = new TaskSource({ client: t3, getSettings: () => settings, log: l => console.log('[tasks]', l) });
 const voice = new VoiceSessionManager({
   client: t3,
@@ -311,13 +324,13 @@ function ensurePetOnTop(reason) {
 }
 
 // ---------------- windows ----------------
-const PET_W = 312;
-const PET_H = 560; // room for status bubble above + pet + minimal voice/composer capsule below; empty space is click-through
-const PET_DOCK_RESERVE = 44;
+const PET_W = 356;
+const PET_H = 608; // room for floating glass thread bubbles above + pet + morphing glass dock below; empty space is click-through
+const PET_DOCK_RESERVE = 64;
 
 // The pet's own position (settings.petPos, the sprite's top-left on screen) is kept separate from its
 // window. The window always stays fully on screen; near an edge the pet moves inside the window instead,
-// so the bubble can open wherever there is room (above or below, shifted left or right).
+// so the bubbles can open wherever there is room (above or below, shifted left or right).
 function spriteSize() {
   const s = settings.scale || 0.6;
   return { w: Math.round(192 * s), h: Math.round(208 * s) };
@@ -328,13 +341,13 @@ function displayFor(p, w, h) {
 function currentPetPos() {
   const { w, h } = spriteSize();
   let p = settings.petPos;
-  if (!p && settings.position) p = { x: settings.position.x + PET_W - 8 - w, y: settings.position.y + PET_H - PET_DOCK_RESERVE - h }; // older setting
+  if (!p && settings.position) p = { x: settings.position.x + PET_W - 24 - w, y: settings.position.y + PET_H - PET_DOCK_RESERVE - h }; // older setting
   if (!p) {
     const wa = screen.getPrimaryDisplay().workArea;
-    p = { x: wa.x + wa.width - w - 32, y: wa.y + wa.height - h - PET_DOCK_RESERVE - 4 };
+    p = { x: wa.x + wa.width - w - 36, y: wa.y + wa.height - h - PET_DOCK_RESERVE - 6 };
   }
   const d = displayFor(p, w, h);
-  const maxY = Math.max(d.y, d.y + d.height - h - 36);
+  const maxY = Math.max(d.y, d.y + d.height - h - Math.min(PET_DOCK_RESERVE, 58));
   return { x: Math.min(Math.max(p.x, d.x), d.x + d.width - w), y: Math.min(Math.max(p.y, d.y), maxY) };
 }
 function petLayout() {
@@ -343,7 +356,7 @@ function petLayout() {
   const d = displayFor(p, w, h);
   const winW = Math.min(PET_W, d.width);
   const winH = Math.min(PET_H, d.height);
-  let wx = p.x - (winW - 8 - w); // preferred: pet near the window's bottom-right corner
+  let wx = p.x - (winW - 24 - w); // preferred: pet near the window's bottom-right with breathing room for glass shadows
   let wy = p.y - (winH - PET_DOCK_RESERVE - h);
   wx = Math.min(Math.max(wx, d.x), d.x + d.width - winW);
   wy = Math.min(Math.max(wy, d.y), d.y + d.height - winH);
@@ -385,7 +398,7 @@ function createPetWindow() {
     ...L.win,
     transparent: true, frame: false, resizable: false, movable: true, skipTaskbar: true,
     alwaysOnTop: true, hasShadow: false, focusable: true, show: false, backgroundColor: '#00000000',
-    title: 'T3 Pet', fullscreenable: false,
+    title: APP_NAME, fullscreenable: false,
     webPreferences: {
       preload: path.join(__dirname, 'preload-pet.js'),
       contextIsolation: true,
@@ -472,7 +485,7 @@ function openPanel(tab = 'tasks') {
     alwaysOnTop: true, fullscreenable: false, minimizable: false, maximizable: false,
     backgroundColor: '#00000000', hasShadow: !IS_WIN,
     ...(IS_MAC ? { vibrancy: 'popover', visualEffectState: 'active' } : {}),
-    title: 'T3 Pet', icon: ICON,
+    title: APP_NAME, icon: ICON,
     webPreferences: {
       preload: path.join(__dirname, 'preload-panel.js'),
       contextIsolation: true,
@@ -642,11 +655,11 @@ function trayMenu() {
     { label: 'Settings', click: () => openPanel('settings') },
     { label: 'Check for updates…', click: () => { openPanel('settings'); if (updateManager) updateManager.check(); } },
     { type: 'separator' },
-    { label: 'Quit T3 Pet', click: () => { app.isQuitting = true; app.quit(); } },
+    { label: `Quit ${APP_NAME}`, click: () => { app.isQuitting = true; app.quit(); } },
   ]);
 }
 function updateTray(mood) {
-  if (tray) tray.setToolTip(`T3 Pet: ${mood.label}${petVisible() ? '' : ' (pet hidden: right-click for Show pet)'}`);
+  if (tray) tray.setToolTip(`${APP_NAME}: ${mood.label}${petVisible() ? '' : ' (pet hidden: right-click for Show pet)'}`);
 }
 function petVisible() {
   return !!(petWin && !petWin.isDestroyed() && petWin.isVisible());
@@ -924,7 +937,7 @@ handleIpc('actions:enable', 'either', async (event) => {
       defaultId: 0,
       cancelId: 0,
       title: 'Enable Thread Actions?',
-      message: 'Allow T3 Pet to sign in to T3 Code with full access?',
+      message: `Allow ${APP_NAME} to sign in to T3 Code with full access?`,
       detail: 'Starting threads and organizing tasks (settle, mark unread, snooze) require a 30-day full-access sign-in in T3 Code. You can turn it off or revoke it at any time.',
     });
     response = r.response;
@@ -938,20 +951,20 @@ handleIpc('actions:disable', 'panel', async () => {
   const res = await t3.disableActions().catch(() => ({
     ok: true,
     revoked: false,
-    warning: 'Turned off locally, but T3 Pet could not revoke the sign-in in T3. Please revoke "T3 Pet (actions)" in T3 → Settings → Sharing & access.',
+    warning: `Turned off locally, but ${APP_NAME} could not revoke the sign-in in T3. Please revoke "${t3.actionsLabel}" in T3 → Settings → Sharing & access.`,
   }));
   return { ...publicSettings(), revocationWarning: res && res.warning ? res.warning : null };
 });
 
 handleIpc('settings:get', 'panel', () => publicSettings());
-handleIpc('updates:get', 'panel', () => updateManager ? updateManager.getState() : { status: 'idle', currentVersion: app.getVersion(), available: false });
-handleIpc('updates:check', 'panel', async () => updateManager
+handleIpc('updates:get', 'either', () => updateManager ? updateManager.getState() : { status: 'idle', currentVersion: app.getVersion(), available: false });
+handleIpc('updates:check', 'either', async () => updateManager
   ? updateManager.check()
   : { status: 'check-error', currentVersion: app.getVersion(), available: false, error: 'The update checker is starting.' });
-handleIpc('updates:open', 'panel', async () => updateManager
+handleIpc('updates:open', 'either', async () => updateManager
   ? updateManager.openUpdate()
   : { status: 'error', currentVersion: app.getVersion(), available: false, error: 'The update checker is starting.' });
-handleIpc('updates:release', 'panel', async () => {
+handleIpc('updates:release', 'either', async () => {
   if (updateManager) await updateManager.openRelease();
   else await shell.openExternal(RELEASES_URL);
   return { ok: true };
@@ -1274,7 +1287,10 @@ app.whenReady().then(() => {
     platform: process.platform,
     arch: process.arch,
   });
-  updateManager.on('state', state => send(panelWin, 'updates:state', state));
+  updateManager.on('state', state => {
+    send(panelWin, 'updates:state', state);
+    send(petWin, 'updates:state', state);
+  });
   const checkForUpdates = async () => {
     if (app.isQuitting) return;
     try { await updateManager.check(); }

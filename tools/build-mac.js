@@ -2,21 +2,23 @@
 // plus Developer ID signed + Apple notarized release builds (`--signed`).
 //
 // Modes:
-//   node tools/build-mac.js [--arm64] [--x64] [--dir]
+//   node tools/build-mac.js [--arm64] [--x64] [--dir] [--beta]
 //     Ad-hoc inside-out signed local build (no Keychain prompts).
 //
-//   node tools/build-mac.js --signed [--local] [--no-notarize]
-//     Developer ID signed, hardened-runtime, Apple-notarized release build:
-//       - Builds + notarizes + staples both arm64 and x64 .app bundles.
-//       - Packages unversioned DMGs (T3-Pet-arm64.dmg, T3-Pet-x64.dmg) and
-//         versioned Squirrel.Mac ZIPs (T3-Pet-<ver>-arm64.zip, T3-Pet-<ver>-x64.zip).
-//       - Re-signs both DMGs with Developer ID + secure timestamp, then notarizes
-//         and staples each DMG via xcrun notarytool + xcrun stapler.
-//       - Generates Squirrel.Mac feeds (releases-arm64.json, releases-x64.json).
+//   node tools/build-mac.js --signed [--local] [--no-notarize] [--dir] [--beta] [--arm64] [--x64]
+//     Developer ID signed, hardened-runtime, Apple-notarized release (or --beta) build:
+//       - Default release: builds + notarizes + staples both arm64 and x64 .app bundles,
+//         packages unversioned DMGs (T3-Pet-arm64.dmg, T3-Pet-x64.dmg) and versioned
+//         Squirrel.Mac ZIPs (T3-Pet-<ver>-arm64.zip, T3-Pet-<ver>-x64.zip), re-signs +
+//         notarizes + staples both DMGs, and generates Squirrel.Mac JSON feeds.
+//       - With --beta: builds T3 Pet Beta (productName + extraMetadata.productName =
+//         "T3 Pet Beta", appId + extraMetadata.appId = "dev.t3pet.desktop.beta", dir
+//         target, arm64 by default, no signed-updates.json) so local pre-release builds
+//         stay isolated from official /Applications/T3 Pet.app.
 //
 // Credentials for --signed:
 //   Signing (CI):    CSC_LINK (base64 .p12 or path), CSC_KEY_PASSWORD, CSC_NAME
-//   Signing (local): --local + CSC_NAME (uses Developer ID cert in login Keychain)
+//   Signing (local): --local (+ optional CSC_NAME; auto-discovers Developer ID cert in login Keychain)
 //   Notarization (one of):
 //     1) APPLE_ID + APPLE_APP_SPECIFIC_PASSWORD + APPLE_TEAM_ID
 //     2) APPLE_API_KEY + APPLE_API_KEY_ID + APPLE_API_ISSUER
@@ -50,6 +52,16 @@ function capture(cmd, args) {
 function normalizeIdentity(raw) {
   if (typeof raw !== 'string') return '';
   return raw.replace(/^Developer ID Application:\s*/i, '').trim();
+}
+
+function discoverLocalDeveloperId() {
+  try {
+    const out = capture('/usr/bin/security', ['find-identity', '-v', '-p', 'codesigning']);
+    const match = out.match(/"Developer ID Application:\s*([^"]+)"/);
+    return match ? match[1].trim() : '';
+  } catch {
+    return '';
+  }
 }
 
 function resolveNotaryArgs(env) {
@@ -202,39 +214,76 @@ function main() {
     throw new Error('tools/build-mac.js can only run on macOS.');
   }
   const argv = process.argv.slice(2);
+  const beta = argv.includes('--beta');
+  const dirOnly = argv.includes('--dir') || beta;
+  const requested = [];
+  if (argv.includes('--arm64')) requested.push('arm64');
+  if (argv.includes('--x64')) requested.push('x64');
+  const productName = beta ? 'T3 Pet Beta' : 'T3 Pet';
+  const appId = beta ? 'dev.t3pet.desktop.beta' : null;
+
   if (argv.includes('--signed')) {
     const localKeychain = argv.includes('--local');
     const noNotarize = argv.includes('--no-notarize');
-    const required = localKeychain ? ['CSC_NAME'] : ['CSC_LINK', 'CSC_KEY_PASSWORD', 'CSC_NAME'];
-    for (const name of required) {
-      if (!process.env[name]) throw new Error(`Signed releases require ${name}.`);
+    const archs = requested.length ? requested : (beta ? ['arm64'] : ['arm64', 'x64']);
+    let rawCscName = process.env.CSC_NAME || '';
+    if (!localKeychain) {
+      for (const name of ['CSC_LINK', 'CSC_KEY_PASSWORD', 'CSC_NAME']) {
+        if (!process.env[name]) throw new Error(`Signed releases require ${name}.`);
+      }
+    } else if (!rawCscName) {
+      rawCscName = discoverLocalDeveloperId();
+      if (!rawCscName) {
+        throw new Error('Signed local builds require CSC_NAME or a Developer ID Application certificate in the login Keychain.');
+      }
     }
-    const identity = normalizeIdentity(process.env.CSC_NAME);
+    const identity = normalizeIdentity(rawCscName);
     if (!identity) throw new Error('Signed releases require a non-empty CSC_NAME.');
     const notaryArgs = noNotarize ? null : resolveNotaryArgs(process.env);
 
     const pkg = require('../package.json');
     fs.mkdirSync(DIST, { recursive: true });
-    for (const name of ['mac', 'mac-arm64', 'T3-Pet-arm64.dmg', 'T3-Pet-x64.dmg', 'releases-arm64.json', 'releases-x64.json']) {
-      fs.rmSync(path.join(DIST, name), { recursive: true, force: true });
+    for (const arch of archs) {
+      fs.rmSync(path.join(DIST, arch === 'arm64' ? 'mac-arm64' : 'mac'), { recursive: true, force: true });
     }
-    const marker = path.join(DIST, 'signed-updates.json');
-    fs.writeFileSync(marker, JSON.stringify({ enabled: true }));
-    const config = path.join(DIST, 'signed-build.json');
-    fs.writeFileSync(config, JSON.stringify({
+    if (!dirOnly) {
+      for (const name of ['T3-Pet-arm64.dmg', 'T3-Pet-x64.dmg', 'releases-arm64.json', 'releases-x64.json']) {
+        fs.rmSync(path.join(DIST, name), { recursive: true, force: true });
+      }
+    }
+    const buildConfig = {
       extends: null,
       ...pkg.build,
       forceCodeSigning: true,
-      extraResources: [{ from: marker, to: 'signed-updates.json' }],
       mac: {
         ...pkg.build.mac,
         identity,
         hardenedRuntime: true,
         notarize: !noNotarize,
-        target: [{ target: 'dmg', arch: ['arm64', 'x64'] }, { target: 'zip', arch: ['arm64', 'x64'] }],
+        target: dirOnly
+          ? [{ target: 'dir', arch: archs }]
+          : [{ target: 'dmg', arch: archs }, { target: 'zip', arch: archs }],
         artifactName: 'T3-Pet-${version}-${arch}.${ext}',
       },
-    }));
+    };
+    if (noNotarize) {
+      buildConfig.mac.timestamp = 'none';
+    }
+    if (beta) {
+      buildConfig.productName = productName;
+      buildConfig.appId = appId;
+      buildConfig.extraMetadata = {
+        ...(pkg.build.extraMetadata || {}),
+        productName,
+        appId,
+      };
+    } else {
+      const marker = path.join(DIST, 'signed-updates.json');
+      fs.writeFileSync(marker, JSON.stringify({ enabled: true }));
+      buildConfig.extraResources = [{ from: marker, to: 'signed-updates.json' }];
+    }
+    const config = path.join(DIST, 'signed-build.json');
+    fs.writeFileSync(config, JSON.stringify(buildConfig));
 
     const tempKeychain = (!localKeychain && process.env.CSC_LINK)
       ? createTempKeychainFromCscLink(process.env.CSC_LINK, process.env.CSC_KEY_PASSWORD)
@@ -251,47 +300,56 @@ function main() {
       }
       run(BUILDER, ['--mac', '--publish', 'never', '--config', config], builderEnv, unsetEnv);
 
-      // dmg-builder signs DMGs without --timestamp, which Apple's notary service
-      // rejects. Re-sign both unversioned DMGs with --force --timestamp while the
-      // signing keychain is still active, then notarize and staple each DMG.
-      for (const arch of ['arm64', 'x64']) {
-        const dmgPath = path.join(DIST, `T3-Pet-${arch}.dmg`);
-        if (!fs.existsSync(dmgPath)) {
-          throw new Error(`Expected DMG not found after build: ${dmgPath}`);
-        }
-        console.log(`\n==> Signing ${path.basename(dmgPath)} with Developer ID + secure timestamp...`);
-        const signArgs = ['--force', '--timestamp', '--sign', `Developer ID Application: ${identity}`];
-        if (tempKeychain) signArgs.push('--keychain', tempKeychain.keychainPath);
-        signArgs.push(dmgPath);
-        run('/usr/bin/codesign', signArgs);
+      if (!dirOnly) {
+        // dmg-builder signs DMGs without --timestamp, which Apple's notary service
+        // rejects. Re-sign both unversioned DMGs with --force --timestamp while the
+        // signing keychain is still active, then notarize and staple each DMG.
+        for (const arch of archs) {
+          const dmgPath = path.join(DIST, `T3-Pet-${arch}.dmg`);
+          if (!fs.existsSync(dmgPath)) {
+            throw new Error(`Expected DMG not found after build: ${dmgPath}`);
+          }
+          console.log(`\n==> Signing ${path.basename(dmgPath)} with Developer ID + secure timestamp...`);
+          const signArgs = ['--force', '--timestamp', '--sign', `Developer ID Application: ${identity}`];
+          if (tempKeychain) signArgs.push('--keychain', tempKeychain.keychainPath);
+          signArgs.push(dmgPath);
+          run('/usr/bin/codesign', signArgs);
 
-        if (!noNotarize) {
-          console.log(`==> Notarizing ${path.basename(dmgPath)} with xcrun notarytool...`);
-          run('xcrun', ['notarytool', 'submit', dmgPath, ...notaryArgs, '--wait']);
-          console.log(`==> Stapling notarization ticket onto ${path.basename(dmgPath)}...`);
-          run('xcrun', ['stapler', 'staple', dmgPath]);
+          if (!noNotarize) {
+            console.log(`==> Notarizing ${path.basename(dmgPath)} with xcrun notarytool...`);
+            run('xcrun', ['notarytool', 'submit', dmgPath, ...notaryArgs, '--wait']);
+            console.log(`==> Stapling notarization ticket onto ${path.basename(dmgPath)}...`);
+            run('xcrun', ['stapler', 'staple', dmgPath]);
+          }
         }
       }
     } finally {
       if (tempKeychain) tempKeychain.cleanup();
     }
 
-    run(process.execPath, ['tools/update-manifests.js']);
+    if (!dirOnly) {
+      run(process.execPath, ['tools/update-manifests.js']);
+    }
     return;
   }
-  const dirOnly = argv.includes('--dir');
-  const requested = [];
-  if (argv.includes('--arm64')) requested.push('arm64');
-  if (argv.includes('--x64')) requested.push('x64');
-  const archs = requested.length ? requested : ['arm64', 'x64'];
+  const archs = requested.length ? requested : (beta ? ['arm64'] : ['arm64', 'x64']);
 
   for (const arch of archs) {
     const outDir = path.join(DIST, arch === 'arm64' ? 'mac-arm64' : 'mac');
-    const appPath = path.join(outDir, 'T3 Pet.app');
+    const appPath = path.join(outDir, `${productName}.app`);
     fs.rmSync(outDir, { recursive: true, force: true });
 
-    console.log(`\n==> Packing T3 Pet (${arch})...`);
-    run(BUILDER, ['--mac', 'dir', `--${arch}`, '--publish', 'never', '-c.mac.identity=null']);
+    console.log(`\n==> Packing ${productName} (${arch})...`);
+    const packArgs = ['--mac', 'dir', `--${arch}`, '--publish', 'never', '-c.mac.identity=null'];
+    if (beta) {
+      packArgs.push(
+        `-c.productName=${productName}`,
+        `-c.extraMetadata.productName=${productName}`,
+        `-c.appId=${appId}`,
+        `-c.extraMetadata.appId=${appId}`,
+      );
+    }
+    run(BUILDER, packArgs);
 
     console.log(`==> Inside-out ad-hoc signing ${path.relative(ROOT, appPath)}...`);
     adhocSignApp(appPath);

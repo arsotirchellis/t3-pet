@@ -307,11 +307,43 @@ function buildThemeVars(tokens, appearance, fonts) {
   const qaCandidate = dark ? pick(tokens, ['chrome', 'sidebar', 'surfaceOverlay'], surfaceRaised) : pick(tokens, ['surfaceOverlay', 'surfaceRaised', 'chrome'], surface);
   const qaBg = colorDistance(qaCandidate, hover) >= 8 ? qaCandidate : bubbleBgSolid;
   const bubbleShadow = dark
-    ? '0 14px 36px -6px rgba(0, 0, 0, 0.54), 0 2px 8px rgba(0, 0, 0, 0.32)'
-    : '0 14px 36px -6px rgba(20, 20, 19, 0.20), 0 2px 8px rgba(20, 20, 19, 0.09)';
+    ? '0 14px 34px -8px rgba(0, 0, 0, 0.50), 0 4px 12px -2px rgba(0, 0, 0, 0.30)'
+    : '0 14px 32px -8px rgba(18, 22, 34, 0.18), 0 3px 10px -2px rgba(18, 22, 34, 0.09)';
   const panelShadow = dark
     ? '0 24px 60px rgba(0, 0, 0, 0.52), 0 2px 10px rgba(0, 0, 0, 0.35)'
     : '0 24px 60px rgba(20, 20, 19, 0.18), 0 2px 8px rgba(20, 20, 19, 0.10)';
+
+  // Liquid Glass optical tokens harmonized with the active T3 Code theme.
+  // High-opacity frosted satin glass (~95-97%) inherits the active theme palette and
+  // subtle ambient tone without allowing sharp text from behind the window to bleed through.
+  const glassTopBase = dark
+    ? mixColors(surface, '#ffffff', 0.14)
+    : mixColors(surface, '#ffffff', 0.65);
+  const glassBottomBase = dark
+    ? mixColors(surface, '#ffffff', 0.06)
+    : mixColors(surface, '#eef1f8', 0.25);
+  const glassHoverTopBase = dark
+    ? mixColors(surface, '#ffffff', 0.20)
+    : mixColors(surface, '#ffffff', 0.80);
+  const glassHoverBottomBase = dark
+    ? mixColors(surface, '#ffffff', 0.11)
+    : mixColors(surface, '#ffffff', 0.45);
+  const glassDoneTopBase = dark
+    ? mixColors(surface, '#ffffff', 0.08)
+    : mixColors(surface, '#ffffff', 0.42);
+  const glassDoneBottomBase = dark
+    ? mixColors(surface, '#ffffff', 0.02)
+    : mixColors(surface, '#eef1f8', 0.30);
+
+  const glassTop = withAlpha(glassTopBase, dark ? 0.96 : 0.96);
+  const glassBottom = withAlpha(glassBottomBase, dark ? 0.97 : 0.95);
+  const glassHoverTop = withAlpha(glassHoverTopBase, dark ? 0.97 : 0.98);
+  const glassHoverBottom = withAlpha(glassHoverBottomBase, dark ? 0.98 : 0.97);
+  const glassDoneTop = withAlpha(glassDoneTopBase, dark ? 0.95 : 0.95);
+  const glassDoneBottom = withAlpha(glassDoneBottomBase, dark ? 0.96 : 0.94);
+  const glassPillBg = dark ? 'rgba(255, 255, 255, 0.09)' : 'rgba(15, 23, 42, 0.06)';
+  const glassPillHover = dark ? 'rgba(255, 255, 255, 0.15)' : 'rgba(15, 23, 42, 0.10)';
+  const glassOuterRing = dark ? 'rgba(0, 0, 0, 0.48)' : 'rgba(15, 23, 42, 0.11)';
 
   const vars = {
     // Hover bubble (pet.css)
@@ -326,6 +358,16 @@ function buildThemeVars(tokens, appearance, fonts) {
     '--bubble-shadow': bubbleShadow,
     '--hover': hover,
     '--qa-bg': qaBg,
+    // Liquid glass surface tokens
+    '--glass-top': glassTop,
+    '--glass-bottom': glassBottom,
+    '--glass-hover-top': glassHoverTop,
+    '--glass-hover-bottom': glassHoverBottom,
+    '--glass-done-top': glassDoneTop,
+    '--glass-done-bottom': glassDoneBottom,
+    '--glass-pill-bg': glassPillBg,
+    '--glass-pill-hover': glassPillHover,
+    '--glass-outer-ring': glassOuterRing,
     // Panel (panel.css)
     '--bg': sidebar,
     '--bg2': canvas,

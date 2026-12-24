@@ -37,4 +37,9 @@ contextBridge.exposeInMainWorld('pet', {
   voiceFinish: req => ipcRenderer.invoke('voice:finish', req),
   voiceCancel: sessionId => ipcRenderer.send('voice:cancel', sessionId),
   onVoicePreview: fn => on('voice:preview', fn),
+  updateState: () => ipcRenderer.invoke('updates:get'),
+  onUpdateState: fn => on('updates:state', fn),
+  checkUpdates: () => ipcRenderer.invoke('updates:check'),
+  openUpdate: () => ipcRenderer.invoke('updates:open'),
+  openUpdateRelease: () => ipcRenderer.invoke('updates:release'),
 });

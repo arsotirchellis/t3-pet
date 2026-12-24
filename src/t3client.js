@@ -324,19 +324,29 @@ class T3Client {
    * @param {(line: string) => void} [o.log]
    * @param {string} [o.readTtl]
    * @param {string} [o.readLabel]
+   * @param {string} [o.actionsLabel]
+   * @param {string} [o.voiceLabel]
    */
-  constructor({ loadSecret, saveSecret, log = () => {}, readTtl = '30d', readLabel = READ_LABEL }) {
+  constructor({ loadSecret, saveSecret, log = () => {}, readTtl = '30d', readLabel = READ_LABEL, actionsLabel = ACTIONS_LABEL, voiceLabel = VOICE_LABEL }) {
     if (typeof readTtl !== 'string' || !readTtl.trim() || /[\0\r\n]/.test(readTtl)) {
       throw new Error('Invalid T3Client readTtl');
     }
     if (typeof readLabel !== 'string' || !readLabel.trim() || /[\0\r\n]/.test(readLabel)) {
       throw new Error('Invalid T3Client readLabel');
     }
+    if (typeof actionsLabel !== 'string' || !actionsLabel.trim() || /[\0\r\n]/.test(actionsLabel)) {
+      throw new Error('Invalid T3Client actionsLabel');
+    }
+    if (typeof voiceLabel !== 'string' || !voiceLabel.trim() || /[\0\r\n]/.test(voiceLabel)) {
+      throw new Error('Invalid T3Client voiceLabel');
+    }
     this.loadSecret = loadSecret;
     this.saveSecret = saveSecret;
     this.log = log;
     this.readTtl = readTtl.trim();
     this.readLabel = readLabel.trim();
+    this.actionsLabel = actionsLabel.trim();
+    this.voiceLabel = voiceLabel.trim();
     this.home = t3Home();
     this.sessions = {};
     this.lastIssueAttempt = 0;
@@ -514,7 +524,7 @@ class T3Client {
     for (const s of list) {
       if (!s || typeof s !== 'object') continue;
       const label = (s.client && s.client.label) || s.label;
-      if (label === ACTIONS_LABEL) ids.push(s.sessionId);
+      if (label === this.actionsLabel) ids.push(s.sessionId);
     }
     return ids;
   }
@@ -548,7 +558,7 @@ class T3Client {
         throw new McpError(`T3's command-line tool was not found at ${this.cliPath}. Restart or update T3 Code, then try again.`, { code: 'no_cli' });
       }
       const prev = this.voiceCred;
-      const cred = await this.issueSession(['--scope', 'orchestration:operate', '--ttl', '4h', '--label', VOICE_LABEL]);
+      const cred = await this.issueSession(['--scope', 'orchestration:operate', '--ttl', '4h', '--label', this.voiceLabel]);
       this.voiceCred = cred;
       if (prev && prev.sessionId && prev.sessionId !== cred.sessionId) {
         this.revokeSession(prev.sessionId).catch(() => {});
@@ -731,7 +741,7 @@ class T3Client {
       const { res: pc, text: pcText } = await fetchBoundedText(new URL('/api/auth/pairing-token', origin), {
         method: 'POST',
         headers: { Authorization: `Bearer ${setup.token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ access: 'full-access', label: ACTIONS_LABEL }),
+        body: JSON.stringify({ access: 'full-access', label: this.actionsLabel }),
       }, { timeoutMs: 30000 });
       const pcj = parseJsonObject(pcText) || {};
       if (!pc.ok || typeof pcj.credential !== 'string' || !pcj.credential) {
@@ -743,7 +753,7 @@ class T3Client {
       const { res: reg, text: regText } = await fetchBoundedText(new URL('/oauth/mcp/register', origin), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ client_name: ACTIONS_LABEL, redirect_uris: [redirectUri], grant_types: ['authorization_code'], response_types: ['code'], token_endpoint_auth_method: 'none' }),
+        body: JSON.stringify({ client_name: this.actionsLabel, redirect_uris: [redirectUri], grant_types: ['authorization_code'], response_types: ['code'], token_endpoint_auth_method: 'none' }),
       }, { timeoutMs: 30000 });
       const client = parseJsonObject(regText) || {};
       if (!reg.ok || typeof client.client_id !== 'string' || !client.client_id) {
@@ -817,7 +827,7 @@ class T3Client {
   async disableActions() {
     this.saveSecret('actions', null);
     delete this.sessions.actions;
-    const warningMsg = `Turned off locally, but T3 Pet could not revoke the sign-in in T3. Please revoke "${ACTIONS_LABEL}" in T3 → Settings → Sharing & access.`;
+    const warningMsg = `Turned off locally, but T3 Pet could not revoke the sign-in in T3. Please revoke "${this.actionsLabel}" in T3 → Settings → Sharing & access.`;
     const ids = await this.listActionSessionIds().catch(() => null);
     if (!ids) return { ok: true, revoked: false, warning: warningMsg };
     let allRevoked = true;

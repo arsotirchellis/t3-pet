@@ -35,6 +35,11 @@ window.ICONS = {
   mic: I('<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M9 21h6"/>'),
   stopSquare: I('<rect x="6.5" y="6.5" width="11" height="11" rx="2" fill="currentColor" stroke="none"/>'),
   chevronUp: I('<path d="m6 15 6-6 6 6"/>'),
+  chevronDown: I('<path d="m6 9 6 6 6-6"/>'),
   arrowUp: I('<path d="M12 19V5M6 11l6-6 6 6"/>'),
   update: I('<path d="M20 7v5h-5"/><path d="M20 12a8 8 0 1 1-2.34-5.66L20 9"/>'),
+  statusExclaim: '<svg viewBox="0 0 18 18" width="16" height="16" fill="none" aria-hidden="true"><circle cx="9" cy="9" r="8" fill="currentColor"/><path d="M9 5.1v4.4" stroke="var(--badge-glyph, #1a1817)" stroke-width="2" stroke-linecap="round"/><circle cx="9" cy="12.55" r="1.15" fill="var(--badge-glyph, #1a1817)"/></svg>',
+  statusQuestion: '<svg viewBox="0 0 18 18" width="16" height="16" fill="none" aria-hidden="true"><circle cx="9" cy="9" r="8" fill="currentColor"/><path d="M7.15 7.1a1.95 1.95 0 0 1 3.7.72c0 1.25-1.85 1.65-1.85 2.73" stroke="var(--badge-glyph, #1a1817)" stroke-width="1.8" stroke-linecap="round"/><circle cx="9" cy="13" r="1.05" fill="var(--badge-glyph, #1a1817)"/></svg>',
+  statusCheck: '<svg viewBox="0 0 18 18" width="16" height="16" fill="none" aria-hidden="true"><circle cx="9" cy="9" r="8" fill="currentColor" fill-opacity="0.22" stroke="currentColor" stroke-width="1.35"/><path d="m5.8 9.2 2.15 2.15 4.25-4.5" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  statusStop: '<svg viewBox="0 0 18 18" width="16" height="16" fill="none" aria-hidden="true"><circle cx="9" cy="9" r="8" fill="currentColor" fill-opacity="0.20" stroke="currentColor" stroke-width="1.35"/><rect x="6.5" y="6.5" width="5" height="5" rx="1.2" fill="currentColor"/></svg>',
 };

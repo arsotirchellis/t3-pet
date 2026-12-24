@@ -70,6 +70,7 @@ module.exports = async function testUpdateIntegration() {
             calls.push(args);
             const [cmd, cmdArgs] = args;
             if (cmd === '/usr/bin/security' && cmdArgs[0] === 'list-keychains') return '"/Users/test/login.keychain-db"\n';
+            if (cmd === '/usr/bin/security' && cmdArgs[0] === 'find-identity') return '  1) ABC "Developer ID Application: Example Maintainer (ABCDEFGHIJ)"\n';
             if (String(cmd).includes('electron-builder')) {
               fs.writeFileSync(path.join(root, 'dist', 'T3-Pet-arm64.dmg'), 'dmg-arm64');
               fs.writeFileSync(path.join(root, 'dist', 'T3-Pet-x64.dmg'), 'dmg-x64');
@@ -123,4 +124,17 @@ module.exports = async function testUpdateIntegration() {
   assert.equal(localNotaryCalls.length, 2);
   assert.ok(localNotaryCalls[0][1].includes('--keychain-profile'));
   assert.ok(localNotaryCalls[0][1].includes('example-notary-profile'));
+
+  // 3) Local Developer ID Beta mode (--beta --signed --local --no-notarize --dir)
+  const betaRun = runSignedBuild(['--beta', '--signed', '--local', '--no-notarize', '--dir'], {});
+  assert.equal(betaRun.config.productName, 'T3 Pet Beta');
+  assert.equal(betaRun.config.appId, 'dev.t3pet.desktop.beta');
+  assert.deepEqual(betaRun.config.extraMetadata, { productName: 'T3 Pet Beta', appId: 'dev.t3pet.desktop.beta' });
+  assert.equal(betaRun.config.mac.identity, 'Example Maintainer (ABCDEFGHIJ)');
+  assert.equal(betaRun.config.mac.notarize, false);
+  assert.equal(betaRun.config.mac.timestamp, 'none');
+  assert.deepEqual(betaRun.config.mac.target, [{ target: 'dir', arch: ['arm64'] }]);
+  assert.equal(betaRun.config.extraResources, undefined, 'beta builds must not bundle signed-updates.json');
+  assert.equal(betaRun.calls.some(c => c[0] === 'xcrun'), false, 'beta builds skip notarization and stapling');
+  assert.equal(betaRun.calls.some(c => Array.isArray(c[1]) && c[1][0] === 'tools/update-manifests.js'), false, 'beta dir builds skip feed manifests');
 };

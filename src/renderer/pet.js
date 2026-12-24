@@ -25,6 +25,9 @@ let bubbleAnimTimer = null;
 let bubbleEndHandler = null;
 let lastBubbleMode = 'hidden';
 let dockMode = 'idle';      // 'idle' | 'voice' | 'compose'
+let dockMorphTimer = null;
+let dockMorphEndHandler = null;
+let dockMorphing = false;
 let petLift = 0;            // temporary upward shift (px) so below-pet composer never clips off screen bottom
 let composerDraft = '';
 let composerSelected = '';
@@ -46,7 +49,7 @@ let voiceElapsedTimer = null;
 let voiceCapture = null;    // { stop(), release() }
 let voiceSelection = null;  // { start, end }
 let voiceSubmitAfter = null; // { openInT3 } | null
-const VOICE_METER_BARS = 14;
+const VOICE_METER_BARS = 18;
 const voiceMeterHistory = new Array(VOICE_METER_BARS).fill(0);
 let activeToast = null;     // { event, heading, extraCount }
 let toastTimer = null;
@@ -54,6 +57,10 @@ let showProblemToast = false;
 let problemTimer = null;
 let activeNote = null;      // { text, kind }
 let noteTimer = null;
+let updateState = null;
+let dismissedUpdateTag = '';
+let lastAnnouncedUpdateTag = '';
+let updateActionPending = false;
 let lastWave = Date.now();
 
 const HOVER_ENTER_MS = 110;
@@ -225,35 +232,86 @@ function react(state, loops = 1) {
   restart();
 }
 
-// ---------- bubble ----------
-const LABEL = { waiting: 'Needs your decision', 'needs-reply': 'Asking you', failed: 'Failed', limited: 'Usage limit reached', running: 'Working', stale: 'Stalled (T3 not running)', done: 'Finished', stopped: 'Stopped', idle: 'Quiet' };
-const EVENT_HEAD = { waiting: 'Needs your decision', 'needs-reply': 'A task is asking you', failed: 'Something failed', limited: 'Usage limit reached', done: 'A task finished' };
+// ---------- floating liquid-glass thread bubbles ----------
+const LABEL = {
+  waiting: 'Needs decision',
+  'needs-reply': 'Asking you',
+  failed: 'Failed',
+  limited: 'Usage limit reached',
+  running: 'Working',
+  stale: 'Stalled',
+  done: 'Finished',
+  stopped: 'Stopped',
+  idle: 'Quiet',
+};
+const EVENT_HEAD = { waiting: 'Needs decision', 'needs-reply': 'Asking you', failed: 'Failed', limited: 'Usage limit reached', done: 'Finished' };
 const QUICK = new Set(['done', 'stopped', 'failed', 'limited', 'needs-reply', 'running', 'stale', 'waiting']);
 
 function esc(s) {
   return String(s || '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 }
 
-function fullRowHtml(key, state, title, detail, label, machine, extraClass = '', opts = {}) {
+function statusIconHtml(state) {
   const st = BM.safeState(state);
   const icons = window.ICONS || {};
-  const settleTitle = opts && opts.linkAccessLimited
-    ? `Settle (needs Full access link to ${opts.envLabel || machine || 'this machine'})`
-    : 'Settle';
-  const quick = QUICK.has(st)
-    ? `<div class="qa"><button data-act="settle" title="${esc(settleTitle)}">${icons.check || '✓'}</button><button data-act="dismiss" title="Hide until it changes">${icons.eyeOff || '×'}</button></div>`
-    : '';
-  return `<div class="row ${st}${extraClass ? ' ' + extraClass : ''}" data-thread="${esc(key)}"><span class="dot"></span><div class="txt">
-      <span class="t">${esc(title)}</span>
-      <span class="d">${esc(label)}${machine ? ' · ' + esc(machine) : ''}${detail ? ': ' + esc(detail) : ''}</span>
-    </div>${quick}</div>`;
+  if (st === 'waiting' || st === 'limited' || st === 'failed') return icons.statusExclaim || '!';
+  if (st === 'needs-reply') return icons.statusQuestion || '?';
+  if (st === 'running') return '<span class="run-orb" aria-hidden="true"></span>';
+  if (st === 'stale') return '<span class="run-orb is-stale" aria-hidden="true"></span>';
+  if (st === 'done') return icons.statusCheck || '✓';
+  if (st === 'stopped') return icons.statusStop || '■';
+  return '<span class="idle-orb" aria-hidden="true"></span>';
 }
 
-function compactRowHtml(key, state, title, machine, extraClass = '') {
+function threadBubbleHtml(key, state, title, opts = {}) {
   const st = BM.safeState(state);
-  const tag = BM.SHORT_TAG[st] || LABEL[st] || '';
-  const suffix = machine ? `${tag} · ${machine}` : tag;
-  return `<div class="row compact ${st}${extraClass ? ' ' + extraClass : ''}" data-thread="${esc(key)}"><span class="dot"></span><span class="t">${esc(title)}</span><span class="tag">${esc(suffix)}</span></div>`;
+  const icons = window.ICONS || {};
+  const label = opts.label || LABEL[st] || '';
+  const machine = opts.machine || '';
+  const detail = opts.showDetail ? String(opts.detail || '').trim() : '';
+  const hasDetail = !!detail;
+  const classes = ['tbub', st];
+  if (opts.extraClass) classes.push(opts.extraClass);
+  if (opts.isHero) classes.push('is-hero');
+  if (opts.isDone) classes.push('is-done');
+  if (hasDetail) classes.push('has-detail');
+
+  const settleTitle = opts.linkAccessLimited
+    ? `Settle (needs Full access link to ${opts.envLabel || machine || 'this machine'})`
+    : 'Settle';
+  const quick = opts.actionable !== false && QUICK.has(st)
+    ? `<div class="qa"><button type="button" data-act="settle" title="${esc(settleTitle)}">${icons.check || '✓'}</button><button type="button" data-act="dismiss" title="Hide until it changes">${icons.eyeOff || '×'}</button></div>`
+    : '';
+
+  const statusText = `${label}${machine ? ' · ' + machine : ''}`;
+  const subHtml = hasDetail
+    ? `<div class="tbub-detail"><span class="st-lbl">${esc(statusText)}</span> · ${esc(detail)}</div>`
+    : `<div class="tbub-sub">${esc(statusText)}</div>`;
+  const styleAttr = Number.isFinite(opts.stagger) ? ` style="--stagger:${opts.stagger}"` : '';
+
+  return `<div class="${classes.join(' ')}" data-thread="${esc(key)}"${styleAttr}>
+    <span class="tbub-ico">${statusIconHtml(st)}</span>
+    <div class="tbub-body">
+      <span class="tbub-title">${esc(title)}</span>
+      ${subHtml}
+    </div>
+    ${quick}
+  </div>`;
+}
+
+function staticBubbleHtml({ iconHtml, title, sub, stateClass = 'idle', hero = true }) {
+  return `<div class="tbub is-static ${esc(stateClass)}${hero ? ' is-hero' : ''}" data-open-tasks="1">
+    <span class="tbub-ico">${iconHtml}</span>
+    <div class="tbub-body">
+      <span class="tbub-title">${esc(title)}</span>
+      ${sub ? `<div class="tbub-sub">${esc(sub)}</div>` : ''}
+    </div>
+  </div>`;
+}
+
+function renderMetaPillHtml(text, { showDoneDot = false } = {}) {
+  if (!text) return '';
+  return `<div class="meta-wrap bottom"><div class="meta-pill" data-open-tasks="1">${showDoneDot ? '<span class="mini-dot" aria-hidden="true"></span>' : ''}<span>${esc(text)}</span></div></div>`;
 }
 
 function renderNoteHtml() {
@@ -261,61 +319,239 @@ function renderNoteHtml() {
   const actions = Array.isArray(activeNote.actions) && activeNote.actions.length
     ? `<div class="note-actions">${activeNote.actions.map(a => `<button type="button" class="note-btn" data-note-act="${esc(a.act)}"${a.threadKey ? ` data-thread="${esc(a.threadKey)}"` : ''}>${esc(a.label)}</button>`).join('')}</div>`
     : '';
-  return `<div class="note ${esc(activeNote.kind || '')}"><div class="note-text">${esc(activeNote.text)}</div>${actions}</div>`;
+  return `<div class="note-wrap"><div class="note-pill ${esc(activeNote.kind || '')}"><div class="note-text">${esc(activeNote.text)}</div>${actions}</div></div>`;
+}
+
+function updateTagOf(state) {
+  if (!state || !state.available) return '';
+  const status = state.status || 'idle';
+  if (status === 'checking' || status === 'idle' || status === 'up-to-date') return '';
+  const ver = state.latestVersion || 'new';
+  const phase = status === 'ready' || status === 'installing' ? 'ready' : 'avail';
+  return `${ver}:${phase}`;
+}
+
+function isUpdateBubbleVisible() {
+  const tag = updateTagOf(updateState);
+  return !!tag && tag !== dismissedUpdateTag;
+}
+
+function renderUpdateBubbleHtml(state, { isHero = false } = {}) {
+  if (!state || !state.available) return '';
+  const icons = window.ICONS || {};
+  const status = state.status || 'available';
+  const ver = state.latestVersion ? `v${state.latestVersion}` : '';
+  const busy = status === 'downloading' || status === 'installing' || updateActionPending;
+
+  let title = ver ? `T3 Pet ${ver} available` : 'Update available';
+  let sub = state.canInstall ? 'Download and install update' : 'Open release page to update';
+  let btnLabel = state.canInstall ? 'Update' : 'View';
+  let showBtn = true;
+  let showDismiss = status !== 'installing';
+  let extraCls = '';
+  let iconHtml = icons.update || '↻';
+  let progressHtml = '';
+
+  if (status === 'ready') {
+    title = ver ? `T3 Pet ${ver} is ready` : 'Update is ready';
+    sub = state.error || 'Restart T3 Pet to install';
+    btnLabel = 'Restart';
+  } else if (status === 'installing') {
+    title = 'Restarting T3 Pet…';
+    sub = 'Installing update';
+    showBtn = false;
+    extraCls = ' is-update-busy';
+  } else if (status === 'downloading') {
+    title = ver ? `Downloading ${ver}…` : 'Downloading update…';
+    const pct = Number.isFinite(state.progress) ? Math.max(0, Math.min(100, Math.round(state.progress))) : null;
+    sub = pct !== null ? `${pct}% complete` : 'Updating in the background';
+    showBtn = false;
+    extraCls = ' is-update-busy';
+    progressHtml = pct !== null
+      ? `<div class="upd-progress"><div class="upd-progress-bar" style="width:${pct}%"></div></div>`
+      : '<div class="upd-progress indeterminate"><div class="upd-progress-bar"></div></div>';
+  } else if (status === 'opened') {
+    title = ver ? `${ver} installer opened` : 'Installer opened';
+    sub = state.platform === 'darwin' ? 'Drag into Applications to finish' : 'Follow the installer prompts';
+    btnLabel = state.canInstall ? 'Open' : 'View';
+    extraCls = ' is-update-opened';
+    iconHtml = icons.check || '✓';
+  } else if (status === 'opened-release') {
+    title = ver ? `${ver} release opened` : 'Release page opened';
+    sub = 'Download the installer from GitHub';
+    btnLabel = 'View';
+  } else if (status === 'error') {
+    title = ver ? `Update ${ver} failed` : 'Update did not finish';
+    sub = state.error || 'Try updating again';
+    btnLabel = (state.canInstall || state.automatic) ? 'Retry' : 'View';
+    extraCls = ' is-update-error';
+    iconHtml = icons.alert || '!';
+  }
+
+  const controls = `
+    <div class="upd-controls">
+      ${showBtn ? `<button type="button" class="upd-btn" data-upd-act="install"${busy ? ' disabled' : ''}>${esc(btnLabel)}</button>` : ''}
+      ${showDismiss ? `<button type="button" class="upd-dismiss" data-upd-act="dismiss" title="Dismiss update notice">${icons.close || '×'}</button>` : ''}
+    </div>`;
+
+  return `<div class="tbub is-update${isHero ? ' is-hero' : ''}${extraCls}" data-update="1">
+    <span class="upd-ico" aria-hidden="true">${iconHtml}</span>
+    <div class="tbub-body">
+      <span class="tbub-title">${esc(title)}</span>
+      <div class="tbub-sub">${esc(sub)}</div>
+      ${progressHtml}
+    </div>
+    ${controls}
+  </div>`;
 }
 
 function renderBubbleHtml(view) {
   const multi = !!(snapshot && (snapshot.environments || []).length > 1);
   const machineOf = t => (multi && !t.isLocal ? t.envLabel : '');
+  const showUpdate = isUpdateBubbleVisible();
 
+  if (!view.visible && showUpdate) {
+    return `<div class="bub-scroll">${renderUpdateBubbleHtml(updateState, { isHero: true })}</div>${renderNoteHtml()}`;
+  }
   if (view.mode === 'loading') {
-    return `<div class="head"><span class="head-title">${esc(view.header)}</span></div>`;
+    const upd = showUpdate ? renderUpdateBubbleHtml(updateState, { isHero: false }) : '';
+    return `<div class="bub-scroll">${upd}${staticBubbleHtml({
+      iconHtml: '<span class="run-orb" aria-hidden="true"></span>',
+      title: view.header,
+      sub: 'Connecting to T3 Code',
+      stateClass: 'running',
+      hero: !showUpdate,
+    })}</div>`;
   }
   if (view.mode === 'problem') {
     const pr = snapshot && snapshot.problem;
-    return `<div class="head"><span class="head-title">${esc(view.header)}</span></div><div class="rows-scroll"><div class="d solo">${esc(pr ? pr.text : (snapshot && snapshot.error) || '')}</div></div><div class="more">${esc(view.footer)}</div>`;
+    const detail = pr ? pr.text : ((snapshot && snapshot.error) || '');
+    const upd = showUpdate ? renderUpdateBubbleHtml(updateState, { isHero: false }) : '';
+    return `<div class="bub-scroll">${upd}${staticBubbleHtml({
+      iconHtml: statusIconHtml('waiting'),
+      title: view.header,
+      sub: detail || view.footer,
+      stateClass: 'waiting',
+      hero: !showUpdate,
+    })}</div>${view.footer ? renderMetaPillHtml(view.footer) : ''}`;
   }
   if (view.mode === 'toast' && view.toastEvent) {
     const e = view.toastEvent;
-    const more = view.footer ? `<div class="more">${esc(view.footer)}</div>` : '';
-    return `<div class="head"><span class="mood ${esc(view.moodAnim)}"></span><span class="head-title">${esc(view.header)}</span></div><div class="rows-scroll">${fullRowHtml(e.key, e.kind, e.title, e.detail, 'Click to open', e.envLabel, 'toast-row')}</div>${more}${renderNoteHtml()}`;
+    const upd = showUpdate ? renderUpdateBubbleHtml(updateState, { isHero: false }) : '';
+    const item = threadBubbleHtml(e.key, e.kind, e.title, {
+      detail: e.detail,
+      label: EVENT_HEAD[e.kind] || LABEL[BM.safeState(e.kind)] || 'Update',
+      machine: e.envLabel,
+      extraClass: 'toast-row',
+      showDetail: !!e.detail,
+      isHero: !showUpdate,
+      actionable: true,
+    });
+    const more = view.footer ? renderMetaPillHtml(view.footer) : '';
+    return `<div class="bub-scroll">${upd}${item}</div>${more}${renderNoteHtml()}`;
   }
   if (view.mode === 'pinned') {
-    const toastBanner = view.toastEvent
-      ? compactRowHtml(view.toastEvent.key, view.toastEvent.kind, view.toastEvent.title, view.toastEvent.envLabel, 'toast-row')
+    const totalCount = view.pinnedRows.length + (view.toastEvent ? 1 : 0) + (showUpdate ? 1 : 0);
+    const singleHero = totalCount === 1;
+    const upd = showUpdate ? renderUpdateBubbleHtml(updateState, { isHero: singleHero }) : '';
+    const toastBubble = view.toastEvent
+      ? threadBubbleHtml(view.toastEvent.key, view.toastEvent.kind, view.toastEvent.title, {
+          label: EVENT_HEAD[view.toastEvent.kind] || 'Finished',
+          machine: view.toastEvent.envLabel,
+          extraClass: 'toast-row',
+          showDetail: false,
+          isHero: singleHero,
+          actionable: true,
+        })
       : '';
-    const rows = view.pinnedRows
-      .map(t => compactRowHtml(t.key || t.id, t.state, t.title, machineOf(t)))
+    const bubbles = view.pinnedRows
+      .map(t => threadBubbleHtml(t.key || t.id, t.state, t.title, {
+        label: LABEL[BM.safeState(t.state)],
+        machine: machineOf(t),
+        showDetail: false,
+        isHero: singleHero,
+        actionable: true,
+        linkAccessLimited: !!t.linkAccessLimited,
+        envLabel: t.envLabel,
+      }))
       .join('');
-    const more = view.footer ? `<div class="more">${esc(view.footer)}</div>` : '';
-    return `<div class="head"><span class="mood ${esc(view.moodAnim)}"></span><span class="head-title">${esc(view.header)}</span></div><div class="rows-scroll">${toastBanner}${rows}</div>${more}${renderNoteHtml()}`;
+    // Show concise frosted micro-pill if there are hidden active or finished threads
+    const doneMatch = /\b(\d+)\s+done\b/.exec(view.footer || '');
+    const hiddenActiveMatch = /\+(\d+)\s+more\s+active/.exec(view.footer || '');
+    const metaParts = [];
+    if (hiddenActiveMatch) metaParts.push(`+${hiddenActiveMatch[1]} more`);
+    if (doneMatch) metaParts.push(`${doneMatch[1]} finished`);
+    const metaText = metaParts.join(' · ');
+    const more = metaText ? renderMetaPillHtml(metaText, { showDoneDot: !!doneMatch }) : '';
+    return `<div class="bub-scroll">${upd}${toastBubble}${bubbles}</div>${more}${renderNoteHtml()}`;
   }
   if (view.mode === 'hover') {
+    const upd = showUpdate ? renderUpdateBubbleHtml(updateState, { isHero: false }) : '';
     if (!view.pinnedRows.length && !view.doneRows.length) {
-      return `<div class="head"><span class="mood idle"></span><span class="head-title">All caught up</span></div><div class="rows-scroll"><div class="d solo">Nothing is running or waiting for you. Click me for the task list.</div></div>${renderNoteHtml()}`;
+      return `<div class="bub-scroll">${upd}${staticBubbleHtml({
+        iconHtml: '<span class="idle-orb" aria-hidden="true"></span>',
+        title: 'All caught up',
+        sub: 'Nothing running or waiting',
+        stateClass: 'idle',
+        hero: !showUpdate,
+      })}</div>${renderNoteHtml()}`;
     }
-    let sections = '';
+    const singleHero = view.pinnedRows.length + view.doneRows.length + (showUpdate ? 1 : 0) === 1;
+    let items = upd;
     if (view.pinnedRows.length) {
-      const liveRows = view.pinnedRows
-        .map(t => fullRowHtml(t.key || t.id, t.state, t.title, t.detail, LABEL[BM.safeState(t.state)], machineOf(t), '', { linkAccessLimited: !!t.linkAccessLimited, envLabel: t.envLabel }))
+      items += view.pinnedRows
+        .map(t => threadBubbleHtml(t.key || t.id, t.state, t.title, {
+          detail: t.detail,
+          label: LABEL[BM.safeState(t.state)],
+          machine: machineOf(t),
+          showDetail: true,
+          isHero: singleHero,
+          actionable: true,
+          linkAccessLimited: !!t.linkAccessLimited,
+          envLabel: t.envLabel,
+        }))
         .join('');
-      sections += liveRows;
     }
     if (view.doneRows.length) {
       const totalDone = view.doneRows.length + view.hiddenDone;
-      const doneRows = view.doneRows
-        .map(t => fullRowHtml(t.key || t.id, t.state, t.title, t.detail, LABEL[BM.safeState(t.state)], machineOf(t), '', { linkAccessLimited: !!t.linkAccessLimited, envLabel: t.envLabel }))
+      if (view.pinnedRows.length) {
+        items += `<div class="bub-sep" style="--stagger:0"><span>Finished</span><span class="cnt">${totalDone}</span></div>`;
+      }
+      items += view.doneRows
+        .map((t, idx) => threadBubbleHtml(t.key || t.id, t.state, t.title, {
+          detail: t.detail,
+          label: LABEL[BM.safeState(t.state)],
+          machine: machineOf(t),
+          showDetail: true,
+          isHero: singleHero,
+          isDone: true,
+          stagger: idx + 1,
+          actionable: true,
+          linkAccessLimited: !!t.linkAccessLimited,
+          envLabel: t.envLabel,
+        }))
         .join('');
-      const head = view.pinnedRows.length
-        ? `<div class="sec-head"><span>Finished</span><span class="cnt">${totalDone}</span></div>`
-        : '';
-      sections += head + doneRows;
     }
-    const more = view.footer ? `<div class="more">${esc(view.footer)}</div>` : '';
-    return `<div class="head"><span class="mood ${esc(view.moodAnim)}"></span><span class="head-title">${esc(view.header)}</span></div><div class="rows-scroll">${sections}</div>${more}${renderNoteHtml()}`;
+    const more = view.footer ? renderMetaPillHtml(view.footer) : '';
+    return `<div class="bub-scroll">${items}</div>${more}${renderNoteHtml()}`;
   }
   return '';
 }
+
+function updateBubbleScrollMask() {
+  const scroller = bubbleClip.querySelector('.bub-scroll');
+  if (!scroller) return;
+  const overflow = scroller.scrollHeight > scroller.clientHeight + 2;
+  const atTop = scroller.scrollTop <= 2;
+  const atBottom = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2;
+  scroller.classList.toggle('can-scroll-top', overflow && !atTop);
+  scroller.classList.toggle('can-scroll-bottom', overflow && !atBottom);
+}
+bubbleClip.addEventListener('scroll', e => {
+  if (e.target && e.target.classList && e.target.classList.contains('bub-scroll')) {
+    updateBubbleScrollMask();
+  }
+}, true);
 
 /** Make `cur`'s children match `next`'s, reusing elements so hover state survives (no flicker). */
 function morph(cur, next) {
@@ -325,7 +561,7 @@ function morph(cur, next) {
     const n = b[i];
     const c = a[i];
     if (!c) { cur.appendChild(n.cloneNode(true)); continue; }
-    if (c.nodeType !== n.nodeType || c.nodeName !== n.nodeName || (c.dataset && n.dataset && c.dataset.thread !== n.dataset.thread)) {
+    if (c.nodeType !== n.nodeType || c.nodeName !== n.nodeName || (c.dataset && n.dataset && (c.dataset.thread !== n.dataset.thread || c.dataset.update !== n.dataset.update))) {
       cur.replaceChild(n.cloneNode(true), c);
       continue;
     }
@@ -415,31 +651,35 @@ function syncBubble() {
     toast: activeToast,
     showProblem: showProblemToast,
   });
-  bubble.classList.toggle('pinned', view.mode === 'pinned');
-  bubble.classList.toggle('hover', view.mode === 'hover');
-  if (!view.visible) {
+  const showUpdate = isUpdateBubbleVisible();
+  const effectiveVisible = view.visible || showUpdate;
+  const effectiveMode = view.visible ? view.mode : (showUpdate ? 'update' : 'hidden');
+  bubble.classList.toggle('pinned', effectiveMode === 'pinned' || effectiveMode === 'update');
+  bubble.classList.toggle('hover', effectiveMode === 'hover');
+  if (!effectiveVisible) {
     clearBubbleAnim();
     lastBubbleMode = 'hidden';
     bubble.classList.add('hidden');
     return;
   }
   const html = renderBubbleHtml(view);
-  const changed = html !== bubbleHtml || prevMode !== view.mode;
+  const changed = html !== bubbleHtml || prevMode !== effectiveMode;
   if (html !== bubbleHtml) {
     const t = document.createElement('template');
     t.innerHTML = html;
     morph(bubbleClip, t.content);
     bubbleHtml = html;
   }
-  lastBubbleMode = view.mode;
+  lastBubbleMode = effectiveMode;
   if (!wasHidden && changed) {
     bubble.classList.remove('animating');
     bubbleClip.style.height = '';
   }
   positionBubble();
+  updateBubbleScrollMask();
   bubble.classList.remove('hidden');
   if (!wasHidden && changed) {
-    const reveal = prevMode !== view.mode && view.mode === 'hover';
+    const reveal = prevMode !== effectiveMode && effectiveMode === 'hover';
     animateBubbleHeight(prevH, reveal);
   } else if (wasHidden) {
     clearBubbleAnim();
@@ -764,25 +1004,114 @@ function autoSizeComposerInput(ta) {
   ta.style.height = `${nextH}px`;
 }
 
-function renderDockIdle() {
+function syncComposerSendState() {
+  const btn = dock && dock.querySelector('[data-cact="send"]');
+  const ta = document.getElementById('dockInput');
+  if (!btn || !ta) return;
+  btn.classList.toggle('has-text', ta.value.trim().length > 0);
+}
+
+function clearDockMorph() {
+  clearTimeout(dockMorphTimer);
+  dockMorphTimer = null;
+  if (dockMorphEndHandler && dock) {
+    dock.removeEventListener('transitionend', dockMorphEndHandler);
+    dockMorphEndHandler = null;
+  }
+  dockMorphing = false;
+  if (dock) {
+    dock.classList.remove('dock-morphing', 'dock-content-anim');
+    dock.style.width = '';
+    dock.style.height = '';
+    dock.style.borderRadius = '';
+  }
+}
+
+function captureDockRect() {
+  if (!dock || !layout) return null;
+  const r = dock.getBoundingClientRect();
+  if (!(r.width > 0) || !(r.height > 0)) return null;
+  return {
+    left: r.left,
+    top: r.top,
+    width: r.width,
+    height: r.height,
+    radius: window.getComputedStyle(dock).borderRadius || '19px',
+  };
+}
+
+/** Smooth FLIP liquid-glass spring morph between dock modes (idle <-> compose <-> voice). */
+function animateDockMorph(fromRect) {
+  if (!dock || !fromRect || (REDUCED_MOTION && REDUCED_MOTION.matches)) {
+    clearDockMorph();
+    return;
+  }
+  const toLeft = parseFloat(dock.style.left) || 0;
+  const toTop = parseFloat(dock.style.top) || 0;
+  const toWidth = dock.offsetWidth;
+  const toHeight = dock.offsetHeight;
+  const toRadius = window.getComputedStyle(dock).borderRadius || '24px';
+  if (!(toWidth > 0) || !(toHeight > 0)) return;
+  if (
+    Math.abs(toWidth - fromRect.width) < 2 &&
+    Math.abs(toHeight - fromRect.height) < 2 &&
+    Math.abs(toLeft - fromRect.left) < 2 &&
+    Math.abs(toTop - fromRect.top) < 2
+  ) {
+    return;
+  }
+
+  dockMorphing = true;
+  dock.classList.remove('dock-morphing', 'dock-content-anim');
+  dock.style.left = `${Math.round(fromRect.left)}px`;
+  dock.style.top = `${Math.round(fromRect.top)}px`;
+  dock.style.width = `${Math.round(fromRect.width)}px`;
+  dock.style.height = `${Math.round(fromRect.height)}px`;
+  dock.style.borderRadius = fromRect.radius;
+  void dock.offsetWidth;
+
+  dock.classList.add('dock-morphing', 'dock-content-anim');
+  dock.style.left = `${Math.round(toLeft)}px`;
+  dock.style.top = `${Math.round(toTop)}px`;
+  dock.style.width = `${Math.round(toWidth)}px`;
+  dock.style.height = `${Math.round(toHeight)}px`;
+  dock.style.borderRadius = toRadius;
+
+  const finish = () => {
+    clearDockMorph();
+    positionDockAndPet();
+  };
+  dockMorphEndHandler = e => {
+    if (e.target === dock && (e.propertyName === 'width' || e.propertyName === 'height')) finish();
+  };
+  dock.addEventListener('transitionend', dockMorphEndHandler);
+  dockMorphTimer = setTimeout(finish, 360);
+}
+
+function renderDockIdle({ animateFrom = null } = {}) {
   if (!dock) return;
+  clearDockMorph();
   const icons = window.ICONS || {};
   dock.className = 'idle';
-  dock.innerHTML = `
+  dock.innerHTML = `<div class="dock-inner">
     <button type="button" class="dock-btn" data-dock="new" title="New thread in T3 Code">${icons.compose || icons.plus || '+'}</button>
     <span class="dock-sep" aria-hidden="true"></span>
     <button type="button" class="dock-btn" data-dock="voice" title="Dictate &amp; transcribe via T3 Code">${icons.voice || icons.mic || '●'}</button>
     <span class="dock-sep" aria-hidden="true"></span>
-    <button type="button" class="dock-btn" data-dock="tasks" title="Open task list">${icons.chevronUp || '▴'}</button>`;
+    <button type="button" class="dock-btn" data-dock="tasks" title="Open task list">${icons.chevronUp || '▴'}</button>
+  </div>`;
   positionDockAndPet();
+  if (animateFrom) animateDockMorph(animateFrom);
 }
 
-function renderDockVoice() {
+function renderDockVoice({ animateFrom = null } = {}) {
   if (!dock) return;
+  clearDockMorph();
   dock.className = `voice${voicePhase === 'recording' ? ' is-recording' : ''}${voicePhase === 'error' ? ' is-error' : ''}`;
-  dock.innerHTML = `${voiceStripHtml()}${(voicePhase === 'recording' || voicePhase === 'transcribing') ? voicePreviewHtml() : ''}`;
+  dock.innerHTML = `<div class="dock-inner">${voiceStripHtml()}${(voicePhase === 'recording' || voicePhase === 'transcribing') ? voicePreviewHtml() : ''}</div>`;
   if (voicePhase === 'recording') pushVoiceMeterLevel(voiceMeterHistory[voiceMeterHistory.length - 1]);
   positionDockAndPet();
+  if (animateFrom) animateDockMorph(animateFrom);
 }
 
 function renderComposeBar() {
@@ -802,13 +1131,18 @@ function renderComposeBar() {
     if (voicePhase === 'recording') pushVoiceMeterLevel(voiceMeterHistory[voiceMeterHistory.length - 1]);
   } else {
     bar.innerHTML = `
-      <span class="dock-proj-wrap"><select class="dock-proj" id="dockProj" aria-label="Project"></select></span>
+      <span class="dock-proj-wrap">
+        <span class="dock-proj-ico" aria-hidden="true">${icons.folder || ''}</span>
+        <select class="dock-proj" id="dockProj" aria-label="Project"></select>
+        <span class="dock-proj-chev" aria-hidden="true">${icons.chevronDown || '▾'}</span>
+      </span>
       <div class="dock-actions">
         <button type="button" class="act-btn" data-cact="voice" title="Dictate via T3 Code"${composerSending ? ' disabled' : ''}>${icons.voice || icons.mic || '●'}</button>
         <button type="button" class="act-btn" data-cact="open" title="Start &amp; open in T3 Code"${composerSending ? ' disabled' : ''}>${icons.external || '↗'}</button>
         <button type="button" class="act-btn send" data-cact="send" title="Start thread (Enter)"${composerSending ? ' disabled' : ''}>${icons.arrowUp || '↑'}</button>
       </div>`;
     populateComposerProjects();
+    syncComposerSendState();
     const sel = document.getElementById('dockProj');
     if (sel) {
       sel.addEventListener('change', () => {
@@ -819,29 +1153,36 @@ function renderComposeBar() {
       });
     }
   }
-  positionDockAndPet();
+  if (!dockMorphing) positionDockAndPet();
 }
 
 function updateComposerBanners() {
   if (dockMode !== 'compose') return;
   const auth = document.getElementById('dockAuth');
+  const prevAuthHidden = auth ? auth.hidden : true;
   if (auth) auth.hidden = !!composerActionsEnabled;
   const errEl = document.getElementById('dockErr');
+  const prevErrHidden = errEl ? errEl.hidden : true;
+  const prevErrText = errEl ? errEl.textContent : '';
   if (errEl) {
     errEl.hidden = !composerError;
     errEl.textContent = composerError;
   }
-  positionDockAndPet();
+  const heightChanged = (auth && auth.hidden !== prevAuthHidden) ||
+    (errEl && (errEl.hidden !== prevErrHidden || errEl.textContent !== prevErrText));
+  if (heightChanged && dockMorphing) clearDockMorph();
+  if (!dockMorphing) positionDockAndPet();
 }
 
-function renderVoiceUi() {
+function renderVoiceUi({ animateFrom = null } = {}) {
   if (dockMode === 'voice') {
     if (voicePhase === 'idle') {
+      const fromRect = animateFrom || captureDockRect();
       dockMode = 'idle';
-      renderDockIdle();
+      renderDockIdle({ animateFrom: fromRect });
       releaseMouseIfIdle();
     } else {
-      renderDockVoice();
+      renderDockVoice({ animateFrom });
     }
   } else if (dockMode === 'compose') {
     renderComposeBar();
@@ -887,6 +1228,7 @@ function insertTranscriptAtSelection(ta, transcript, sel) {
   ta.value = nextVal;
   composerDraft = nextVal;
   autoSizeComposerInput(ta);
+  syncComposerSendState();
   ta.focus();
   ta.setSelectionRange(nextPos, nextPos);
   positionDockAndPet();
@@ -977,7 +1319,9 @@ async function startVoiceDictation({ standalone = false } = {}) {
     return;
   }
 
+  let animateFrom = null;
   if (standalone) {
+    animateFrom = captureDockRect();
     dockMode = 'voice';
     window.pet.focusSelf();
     ensureComposerProjects();
@@ -998,7 +1342,7 @@ async function startVoiceDictation({ standalone = false } = {}) {
   voiceLabel = '';
   voicePhase = 'preparing';
   const gen = ++voiceOpGen;
-  renderVoiceUi();
+  renderVoiceUi({ animateFrom });
 
   try {
     const started = await window.pet.voiceStart({ projectName: selectedComposerProjectName() });
@@ -1177,6 +1521,7 @@ function releaseMouseIfIdle() {
 
 function closeDockInput({ keepDraft = true } = {}) {
   if (dockMode === 'idle') return;
+  const fromRect = captureDockRect();
   const ta = document.getElementById('dockInput');
   if (ta) composerDraft = keepDraft ? ta.value : '';
   const sel = document.getElementById('dockProj');
@@ -1186,7 +1531,7 @@ function closeDockInput({ keepDraft = true } = {}) {
   composerSending = false;
   composerError = '';
   cancelVoiceDictation();
-  renderDockIdle();
+  renderDockIdle({ animateFrom: fromRect });
   releaseMouseIfIdle();
 }
 
@@ -1268,21 +1613,28 @@ function openComposer({ autoDictate = false, focusEnd = true } = {}) {
     return;
   }
 
+  const fromRect = captureDockRect();
+  clearDockMorph();
   dockMode = 'compose';
   composerSending = false;
   composerError = '';
   window.pet.focusSelf();
+  const icons = window.ICONS || {};
 
   dock.className = 'compose';
-  dock.innerHTML = `
-    <textarea class="dock-input" id="dockInput" rows="1" placeholder="Ask T3 Code…"></textarea>
+  dock.innerHTML = `<div class="dock-inner">
+    <div class="dock-input-row">
+      <textarea class="dock-input" id="dockInput" rows="1" placeholder="Ask T3 Code…"></textarea>
+      <button type="button" class="dock-collapse" data-cact="collapse" title="Collapse (Esc)">${icons.close || '×'}</button>
+    </div>
     <div id="dockPreviewSlot"></div>
     <div class="dock-banner" id="dockAuth" hidden>
       <span>Enable Thread actions to start</span>
       <button type="button" id="dockEnable">Enable</button>
     </div>
     <div class="dock-banner error" id="dockErr" hidden></div>
-    <div class="dock-bar" id="dockBar"></div>`;
+    <div class="dock-bar" id="dockBar"></div>
+  </div>`;
 
   const ta = document.getElementById('dockInput');
   ta.value = composerDraft;
@@ -1290,7 +1642,9 @@ function openComposer({ autoDictate = false, focusEnd = true } = {}) {
   ta.addEventListener('input', () => {
     composerDraft = ta.value;
     composerError = '';
+    if (dockMorphing) clearDockMorph();
     autoSizeComposerInput(ta);
+    syncComposerSendState();
     updateComposerBanners();
   });
   ta.addEventListener('keydown', e => {
@@ -1335,6 +1689,8 @@ function openComposer({ autoDictate = false, focusEnd = true } = {}) {
 
   renderComposeBar();
   updateComposerBanners();
+  positionDockAndPet();
+  if (fromRect) animateDockMorph(fromRect);
   ta.focus();
   if (focusEnd) ta.setSelectionRange(ta.value.length, ta.value.length);
 
@@ -1368,19 +1724,21 @@ function positionDockAndPet() {
   if (!layout || !dock) return;
   const W = window.innerWidth;
   const H = window.innerHeight;
-  const dw = dock.offsetWidth || (dockMode === 'idle' ? 96 : 260);
-  const dh = dock.offsetHeight || 30;
-  const gap = 6;
+  const EDGE_X = 20;
+  const EDGE_BOTTOM = 18;
+  const dw = dock.offsetWidth || (dockMode === 'idle' ? 120 : 304);
+  const dh = dock.offsetHeight || 38;
+  const gap = 8;
   const naturalTop = layout.y + layout.h + gap;
-  const overflow = Math.max(0, (naturalTop + dh) - (H - 6));
-  const nextLift = dockMode === 'idle' ? 0 : Math.min(overflow, Math.max(0, layout.y - 8));
+  const overflow = Math.max(0, (naturalTop + dh) - (H - EDGE_BOTTOM));
+  const nextLift = dockMode === 'idle' ? 0 : Math.min(overflow, Math.max(0, layout.y - 12));
   petLift = nextLift;
   petwrapEl.style.transform = petLift > 0 ? `translateY(${-Math.round(petLift)}px)` : '';
 
   const cx = layout.x + layout.w / 2;
-  const rawLeft = dockMode === 'idle' ? (cx - dw / 2) : (cx - dw * 0.78);
-  const left = Math.min(Math.max(rawLeft, 4), W - dw - 4);
-  const top = Math.min(Math.max(naturalTop - petLift, 4), H - dh - 4);
+  const rawLeft = dockMode === 'idle' ? (cx - dw / 2) : (cx - dw * 0.74);
+  const left = Math.min(Math.max(rawLeft, EDGE_X), Math.max(EDGE_X, W - dw - EDGE_X));
+  const top = Math.min(Math.max(naturalTop - petLift, 12), Math.max(12, H - dh - EDGE_BOTTOM));
   dock.style.left = `${Math.round(left)}px`;
   dock.style.top = `${Math.round(top)}px`;
   positionBubble();
@@ -1394,29 +1752,29 @@ function applyLayout(l) {
   positionDockAndPet();
 }
 
-/** Status bubble above the pet if it fits, else below the dock; follows petLift seamlessly. */
+/** Floating thread bubble stack above the pet if it fits, else below the dock; follows petLift seamlessly. */
 function positionBubble() {
   if (!layout) return;
   const W = window.innerWidth;
   const H = window.innerHeight;
-  const bw = bubble.offsetWidth || 286;
-  const gap = 10;
+  const bw = bubble.offsetWidth || 332;
+  const gap = -2; // .bub-scroll already includes 18px bottom shadow padding
   const cx = layout.x + layout.w / 2;
   const petTop = layout.y - petLift;
   const dockBottom = dock
-    ? Math.max(layout.y + layout.h - petLift, (parseFloat(dock.style.top) || (layout.y + layout.h)) + (dock.offsetHeight || 30))
+    ? Math.max(layout.y + layout.h - petLift, (parseFloat(dock.style.top) || (layout.y + layout.h)) + (dock.offsetHeight || 38))
     : (layout.y + layout.h - petLift);
-  const spaceAbove = petTop - gap - 4;
-  const spaceBelow = H - dockBottom - gap - 4;
+  const spaceAbove = petTop - gap - 6;
+  const spaceBelow = H - dockBottom - gap - 6;
   const prelimBh = bubble.offsetHeight || 120;
-  const below = spaceAbove < Math.min(prelimBh, 130) && spaceBelow > spaceAbove;
+  const below = spaceAbove < Math.min(prelimBh, 120) && spaceBelow > spaceAbove;
   const availH = below ? spaceBelow : spaceAbove;
-  const maxBubbleH = Math.max(110, Math.floor(availH));
+  const maxBubbleH = Math.max(120, Math.floor(availH));
   bubble.style.maxHeight = `${maxBubbleH}px`;
-  bubble.style.setProperty('--bubble-clip-max-h', `${Math.max(108, maxBubbleH - 2)}px`);
-  bubble.style.setProperty('--rows-max-h', `${Math.max(60, maxBubbleH - 52)}px`);
-  const left = Math.min(Math.max(cx - bw * 0.78, 4), W - bw - 4);
-  const tail = Math.min(Math.max(cx - left, 22), bw - 22);
+  bubble.style.setProperty('--bubble-clip-max-h', `${maxBubbleH}px`);
+  bubble.style.setProperty('--rows-max-h', `${Math.max(76, maxBubbleH - 36)}px`);
+  const left = Math.min(Math.max(cx - bw * 0.72, 2), Math.max(2, W - bw - 2));
+  const tail = Math.min(Math.max(cx - left, 32), bw - 32);
   bubble.style.left = `${Math.round(left)}px`;
   if (below) {
     bubble.style.top = `${Math.round(dockBottom + gap)}px`;
@@ -1427,6 +1785,7 @@ function positionBubble() {
   }
   bubble.style.setProperty('--tail-x', `${Math.round(tail)}px`);
   bubble.classList.toggle('below', below);
+  updateBubbleScrollMask();
 }
 renderDockIdle();
 window.pet.onLayout(applyLayout);
@@ -1493,6 +1852,8 @@ function onEnterInteractive() {
     hoverEnterTimer = null;
     if (drag || hovering) return;
     if (!sprite.matches(':hover') && !bubble.matches(':hover')) return;
+    // Keep the update bubble steady under the cursor instead of expanding finished rows below it.
+    if (!sprite.matches(':hover') && bubble.querySelector('[data-update]:hover')) return;
     hovering = true;
     syncBubble();
   }, HOVER_ENTER_MS);
@@ -1553,7 +1914,8 @@ if (dock) {
     if (cBtn) {
       e.stopPropagation();
       const act = cBtn.dataset.cact;
-      if (act === 'voice') startVoiceDictation({ standalone: false });
+      if (act === 'collapse') closeDockInput({ keepDraft: true });
+      else if (act === 'voice') startVoiceDictation({ standalone: false });
       else if (act === 'open') submitComposer({ openInT3: true });
       else if (act === 'send') submitComposer({ openInT3: false });
     }
@@ -1676,7 +2038,60 @@ function note(text, kind, opts = {}) {
   syncBubble();
 }
 
+function onUpdateState(state) {
+  if (!state || typeof state !== 'object') return;
+  updateState = state;
+  const tag = updateTagOf(state);
+  if (tag && tag !== dismissedUpdateTag && tag !== lastAnnouncedUpdateTag && ['available', 'ready'].includes(state.status)) {
+    lastAnnouncedUpdateTag = tag;
+    react('waving', 1);
+  }
+  syncBubble();
+}
+
+async function triggerPetUpdate() {
+  if (!updateState || !updateState.available || updateActionPending) return;
+  const status = updateState.status || 'available';
+  if (status === 'downloading' || status === 'installing') return;
+  updateActionPending = true;
+  syncBubble();
+  try {
+    const fn = (updateState.automatic && status === 'error')
+      ? window.pet.checkUpdates
+      : window.pet.openUpdate;
+    if (typeof fn === 'function') {
+      const next = await fn();
+      if (next && typeof next === 'object') updateState = next;
+    }
+  } catch (err) {
+    note((err && err.message) || 'Could not start update.', 'error');
+  } finally {
+    updateActionPending = false;
+    syncBubble();
+  }
+}
+
 bubble.addEventListener('click', async e => {
+  const updBtn = e.target.closest('[data-upd-act]');
+  if (updBtn) {
+    e.stopPropagation();
+    const act = updBtn.dataset.updAct;
+    if (act === 'dismiss') {
+      dismissedUpdateTag = updateTagOf(updateState);
+      syncBubble();
+      if (bubble.classList.contains('hidden') && dockMode === 'idle' && !drag && !sprite.matches(':hover') && !(dock && dock.matches(':hover'))) {
+        window.pet.mouse(false);
+      }
+    } else if (act === 'install') {
+      triggerPetUpdate();
+    }
+    return;
+  }
+  if (e.target.closest('[data-update]')) {
+    e.stopPropagation();
+    triggerPetUpdate();
+    return;
+  }
   const noteBtn = e.target.closest('[data-note-act]');
   if (noteBtn) {
     e.stopPropagation();
@@ -1695,7 +2110,7 @@ bubble.addEventListener('click', async e => {
     }
     return;
   }
-  if (e.target.closest('.note')) {
+  if (e.target.closest('.note-pill')) {
     e.stopPropagation();
     return;
   }
@@ -1727,13 +2142,18 @@ bubble.addEventListener('click', async e => {
     }
     return;
   }
-  if (row) window.pet.openThread(row.dataset.thread);
-  else window.pet.click();
+  if (row) {
+    window.pet.openThread(row.dataset.thread);
+  } else if (e.target.closest('[data-open-tasks]')) {
+    window.pet.click();
+  }
 });
 sprite.addEventListener('dblclick', () => react('waving', 1));
 
 // ---------- boot ----------
 window.pet.onConfig(applyConfig);
 window.pet.onTasks(onTasks);
+if (typeof window.pet.onUpdateState === 'function') window.pet.onUpdateState(onUpdateState);
 window.pet.config().then(applyConfig);
 window.pet.tasks().then(p => { if (p && p.snapshot) onTasks({ ...p, events: [] }); });
+if (typeof window.pet.updateState === 'function') window.pet.updateState().then(onUpdateState).catch(() => {});

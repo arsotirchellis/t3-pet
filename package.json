@@ -11,7 +11,8 @@
     "test:pipeline": "node tools/pipeline-test.js",
     "icons": "node tools/run-icons.js",
     "dist:win": "electron-builder --win --publish never",
-    "dist:mac": "node tools/build-mac.js"
+    "dist:mac": "node tools/build-mac.js",
+    "dist:beta": "node tools/build-mac.js --beta --signed --local --no-notarize --dir"
   },
   "license": "MIT",
   "devDependencies": {
