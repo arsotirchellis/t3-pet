@@ -1736,10 +1736,9 @@ function positionDockAndPet() {
   petwrapEl.style.transform = petLift > 0 ? `translateY(${-Math.round(petLift)}px)` : '';
 
   const cx = layout.x + layout.w / 2;
-  const rawLeft = dockMode === 'idle' ? (cx - dw / 2) : (cx - dw * 0.74);
-  const left = Math.min(Math.max(rawLeft, EDGE_X), Math.max(EDGE_X, W - dw - EDGE_X));
+  const left = BM.computeDockHorizontal({ cx, dockW: dw, winW: W, margin: EDGE_X });
   const top = Math.min(Math.max(naturalTop - petLift, 12), Math.max(12, H - dh - EDGE_BOTTOM));
-  dock.style.left = `${Math.round(left)}px`;
+  dock.style.left = `${left}px`;
   dock.style.top = `${Math.round(top)}px`;
   positionBubble();
 }
@@ -1773,9 +1772,8 @@ function positionBubble() {
   bubble.style.maxHeight = `${maxBubbleH}px`;
   bubble.style.setProperty('--bubble-clip-max-h', `${maxBubbleH}px`);
   bubble.style.setProperty('--rows-max-h', `${Math.max(76, maxBubbleH - 36)}px`);
-  const left = Math.min(Math.max(cx - bw * 0.72, 2), Math.max(2, W - bw - 2));
-  const tail = Math.min(Math.max(cx - left, 32), bw - 32);
-  bubble.style.left = `${Math.round(left)}px`;
+  const { left, tail } = BM.computeBubbleHorizontal({ cx, bubbleW: bw, winW: W, margin: 2, tailInset: 32 });
+  bubble.style.left = `${left}px`;
   if (below) {
     bubble.style.top = `${Math.round(dockBottom + gap)}px`;
     bubble.style.bottom = 'auto';
@@ -1783,7 +1781,7 @@ function positionBubble() {
     bubble.style.top = 'auto';
     bubble.style.bottom = `${Math.round(H - (petTop - gap))}px`;
   }
-  bubble.style.setProperty('--tail-x', `${Math.round(tail)}px`);
+  bubble.style.setProperty('--tail-x', `${tail}px`);
   bubble.classList.toggle('below', below);
   updateBubbleScrollMask();
 }

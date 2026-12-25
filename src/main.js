@@ -16,6 +16,7 @@ const { IS_WIN, IS_MAC, defaultPython, defaultT3App, openT3App, setMacDevLoginIt
 const { normalizeSettings, sanitizeSettingPatch, parseThreadKey, isSafeId } = require('./settings-util');
 const { CHECK_INTERVAL_MS, RELEASES_URL, UpdateManager } = require('./updater');
 const { MacUpdater } = require('./mac-updater');
+const { computePetWindowLayout } = require('./renderer/bubble-model');
 
 const PKG = require('../package.json');
 const APP_NAME = (typeof PKG.productName === 'string' && PKG.productName.trim())
@@ -351,20 +352,17 @@ function currentPetPos() {
   return { x: Math.min(Math.max(p.x, d.x), d.x + d.width - w), y: Math.min(Math.max(p.y, d.y), maxY) };
 }
 function petLayout() {
-  const { w, h } = spriteSize();
-  const p = currentPetPos();
-  const d = displayFor(p, w, h);
-  const winW = Math.min(PET_W, d.width);
-  const winH = Math.min(PET_H, d.height);
-  let wx = p.x - (winW - 24 - w); // preferred: pet near the window's bottom-right with breathing room for glass shadows
-  let wy = p.y - (winH - PET_DOCK_RESERVE - h);
-  wx = Math.min(Math.max(wx, d.x), d.x + d.width - winW);
-  wy = Math.min(Math.max(wy, d.y), d.y + d.height - winH);
-  return {
-    pet: p,
-    win: { x: Math.round(wx), y: Math.round(wy), width: winW, height: winH },
-    sprite: { x: Math.round(p.x - wx), y: Math.round(p.y - wy), w, h },
-  };
+  const sprite = spriteSize();
+  const pet = currentPetPos();
+  const workArea = displayFor(pet, sprite.w, sprite.h);
+  return computePetWindowLayout({
+    pet,
+    sprite,
+    workArea,
+    maxWinW: PET_W,
+    maxWinH: PET_H,
+    dockReserve: PET_DOCK_RESERVE,
+  });
 }
 function applyPetLayout() {
   if (!petWin || petWin.isDestroyed()) return;

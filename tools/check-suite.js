@@ -2176,6 +2176,65 @@ function testBubbleModel() {
     assert.strictEqual(pinned.footer, '1 done · hover for all');
   }
 
+  // 10g. Pet horizontal alignment: centered under thread bubbles by default; left/right only at screen edges
+  {
+    const workArea = { x: 0, y: 0, width: 1440, height: 900 };
+    const sprite = { w: 115, h: 125 };
+    const bubbleW = 332;
+
+    // Middle of screen -> pet, thread bubbles, and all dock modes share one center axis
+    const mid = BM.computePetWindowLayout({ pet: { x: 662, y: 700 }, sprite, workArea });
+    assert.strictEqual(mid.win.x + mid.sprite.x, 662, 'sprite screen X stays locked to pet.x');
+    const midCx = mid.sprite.x + sprite.w / 2;
+    const midBub = BM.computeBubbleHorizontal({ cx: midCx, bubbleW, winW: mid.win.width });
+    const midPetCenterScreen = 662 + sprite.w / 2;
+    const midBubCenterScreen = mid.win.x + midBub.left + bubbleW / 2;
+    assert.ok(Math.abs(midBubCenterScreen - midPetCenterScreen) <= 0.5, 'bubbles stay centered above pet away from edges');
+    assert.strictEqual(midBub.tail, Math.round(bubbleW / 2), 'bubble transform origin centers on pet');
+    for (const dockW of [124, 282, 304]) {
+      const dockLeft = BM.computeDockHorizontal({ cx: midCx, dockW, winW: mid.win.width });
+      const dockCenterScreen = mid.win.x + dockLeft + dockW / 2;
+      assert.ok(Math.abs(dockCenterScreen - midPetCenterScreen) <= 0.5, `dock (${dockW}px) stays centered under pet`);
+    }
+
+    // Near-left transition where window clamps at workArea.x, but bubbles still have margin to stay centered
+    const nearLeft = BM.computePetWindowLayout({ pet: { x: 114, y: 700 }, sprite, workArea });
+    assert.strictEqual(nearLeft.win.x, 0);
+    const nearLeftCx = nearLeft.sprite.x + sprite.w / 2;
+    const nearLeftBub = BM.computeBubbleHorizontal({ cx: nearLeftCx, bubbleW, winW: nearLeft.win.width });
+    assert.ok(Math.abs((nearLeftBub.left + bubbleW / 2) - nearLeftCx) <= 0.5, 'pet stays centered until bubbles hit screen edge margin');
+
+    // At left screen edge -> bubbles clamp left so pet sits on the left of the threads
+    const leftEdge = BM.computePetWindowLayout({ pet: { x: 0, y: 700 }, sprite, workArea });
+    assert.strictEqual(leftEdge.win.x, 0);
+    assert.strictEqual(leftEdge.sprite.x, 0);
+    const leftCx = leftEdge.sprite.x + sprite.w / 2;
+    const leftBub = BM.computeBubbleHorizontal({ cx: leftCx, bubbleW, winW: leftEdge.win.width });
+    assert.strictEqual(leftBub.left, 2);
+    assert.ok(leftCx < leftBub.left + bubbleW / 2, 'at left edge, pet sits on left side of bubbles');
+    assert.strictEqual(BM.computeDockHorizontal({ cx: leftCx, dockW: 304, winW: leftEdge.win.width }), 20);
+
+    // At right screen edge -> bubbles clamp right so pet sits on the right of the threads (mirror of left)
+    const rightPetX = workArea.width - sprite.w;
+    const rightEdge = BM.computePetWindowLayout({ pet: { x: rightPetX, y: 700 }, sprite, workArea });
+    assert.strictEqual(rightEdge.win.x, workArea.width - rightEdge.win.width);
+    assert.strictEqual(rightEdge.win.x + rightEdge.sprite.x, rightPetX);
+    const rightCx = rightEdge.sprite.x + sprite.w / 2;
+    const rightBub = BM.computeBubbleHorizontal({ cx: rightCx, bubbleW, winW: rightEdge.win.width });
+    assert.strictEqual(rightBub.left, rightEdge.win.width - bubbleW - 2);
+    assert.ok(rightCx > rightBub.left + bubbleW / 2, 'at right edge, pet sits on right side of bubbles');
+    assert.strictEqual(BM.computeDockHorizontal({ cx: rightCx, dockW: 304, winW: rightEdge.win.width }), rightEdge.win.width - 304 - 20);
+
+    // Secondary display with negative X coordinates + larger scale (1.0)
+    const negDisplay = { x: -1920, y: 0, width: 1920, height: 1080 };
+    const bigSprite = { w: 192, h: 208 };
+    const negMid = BM.computePetWindowLayout({ pet: { x: -1000, y: 800 }, sprite: bigSprite, workArea: negDisplay });
+    assert.strictEqual(negMid.win.x + negMid.sprite.x, -1000);
+    const negCx = negMid.sprite.x + bigSprite.w / 2;
+    const negBub = BM.computeBubbleHorizontal({ cx: negCx, bubbleW, winW: negMid.win.width });
+    assert.ok(Math.abs((negMid.win.x + negBub.left + bubbleW / 2) - (-1000 + bigSprite.w / 2)) <= 0.5, 'negative-origin displays center identically');
+  }
+
   console.log('bubble-model checks passed');
 }
 

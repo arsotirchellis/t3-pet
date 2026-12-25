@@ -1,7 +1,9 @@
-// Pure state & view-model logic for the pet speech bubble:
+// Pure state, view-model, and placement logic for the pet window, thread bubbles, and dock:
 // - Always-on compact bubble for active/blocked threads (waiting, needs-reply, failed, running, stale)
 //   capped at 5 rows with clear truncation and done-count hint.
 // - Expanded hover bubble revealing full details, quick actions, and finished/stopped threads.
+// - Horizontal layout that keeps the pet centered under the thread bubbles by default and only
+//   shifts the pet to the left or right of the bubbles when clamped against a screen edge.
 (function (root, factory) {
   const api = factory();
   if (typeof module === 'object' && module.exports) module.exports = api;
@@ -203,6 +205,47 @@
     };
   }
 
+  /**
+   * Place the pet window horizontally centered on the pet by default, clamping to the display's
+   * workArea so the pet only shifts to the left or right of the window near a screen edge.
+   */
+  function computePetWindowLayout({ pet, sprite, workArea, maxWinW = 356, maxWinH = 608, dockReserve = 64 }) {
+    const winW = Math.min(maxWinW, workArea.width);
+    const winH = Math.min(maxWinH, workArea.height);
+    const rawWx = pet.x + sprite.w / 2 - winW / 2;
+    const rawWy = pet.y - (winH - dockReserve - sprite.h);
+    const wx = Math.min(Math.max(rawWx, workArea.x), workArea.x + workArea.width - winW);
+    const wy = Math.min(Math.max(rawWy, workArea.y), workArea.y + workArea.height - winH);
+    const winX = Math.round(wx);
+    const winY = Math.round(wy);
+    return {
+      pet,
+      win: { x: winX, y: winY, width: winW, height: winH },
+      sprite: { x: Math.round(pet.x - winX), y: Math.round(pet.y - winY), w: sprite.w, h: sprite.h },
+    };
+  }
+
+  /**
+   * Horizontally center the thread bubble stack over the pet sprite (`cx`), clamping inside the
+   * window only when the pet is pushed near the left or right edge of the screen.
+   */
+  function computeBubbleHorizontal({ cx, bubbleW, winW, margin = 2, tailInset = 32 }) {
+    const maxLeft = Math.max(margin, winW - bubbleW - margin);
+    const left = Math.round(Math.min(Math.max(cx - bubbleW / 2, margin), maxLeft));
+    const inset = Math.min(tailInset, bubbleW / 2);
+    const tail = Math.round(Math.min(Math.max(cx - left, inset), bubbleW - inset));
+    return { left, tail };
+  }
+
+  /**
+   * Horizontally center the dock pill / voice strip / composer under the pet sprite (`cx`),
+   * clamping to the window edge margin near screen edges.
+   */
+  function computeDockHorizontal({ cx, dockW, winW, margin = 20 }) {
+    const maxLeft = Math.max(margin, winW - dockW - margin);
+    return Math.round(Math.min(Math.max(cx - dockW / 2, margin), maxLeft));
+  }
+
   return {
     PINNED_STATES,
     DONE_STATES,
@@ -216,5 +259,8 @@
     buildHeaderLabel,
     buildPinnedFooter,
     computeBubbleView,
+    computePetWindowLayout,
+    computeBubbleHorizontal,
+    computeDockHorizontal,
   };
 });
